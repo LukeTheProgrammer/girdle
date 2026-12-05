@@ -329,10 +329,15 @@ fn draw_input(frame: &mut Frame, app: &App, layout: &InputLayout, area: Rect) {
         .border_type(BorderType::Rounded)
         .border_style(Style::new().dark_gray())
         .padding(Padding::horizontal(1))
-        .title(Line::from(vec![
-            " girdle ".bold(),
-            format!("· {} ", app.model).dim(),
-        ]))
+        .title(Line::from(match &app.environment {
+            Some(env) => vec![
+                " girdle ".bold(),
+                "· ".dim(),
+                format!("{env} ").cyan().bold(),
+                format!("· {} ", app.model).dim(),
+            ],
+            None => vec![" girdle ".bold(), format!("· {} ", app.model).dim()],
+        }))
         .title_bottom(Line::from(status).right_aligned());
     let inner = block.inner(area);
 

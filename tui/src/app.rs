@@ -98,6 +98,8 @@ pub struct Approval {
 pub struct App {
     /// Shown in the input box's title.
     pub model: String,
+    /// The environment in use, shown in the input box's title.
+    pub environment: Option<String>,
     /// False when no API key is configured yet.
     pub authenticated: bool,
     pub input: Input,
@@ -173,6 +175,7 @@ impl App {
     pub fn new(model: impl Into<String>) -> Self {
         App {
             model: model.into(),
+            environment: None,
             authenticated: true,
             input: Input::default(),
             live: String::new(),

@@ -1043,6 +1043,7 @@ dependencies = [
  "insta",
  "ratatui",
  "serde_json",
+ "tempfile",
  "tokio",
  "unicode-width",
 ]

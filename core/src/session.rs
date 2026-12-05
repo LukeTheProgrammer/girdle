@@ -66,8 +66,9 @@ impl SessionStore {
         SessionStore { dir: dir.into() }
     }
 
-    /// The default store, from `GIRDLE_HOME`, `XDG_DATA_HOME` or `HOME`.
-    pub fn from_env() -> Option<Self> {
+    /// Where sessions were saved before environments, from `GIRDLE_HOME`, `XDG_DATA_HOME`
+    /// or `HOME`. Only read when moving them into an environment.
+    pub fn legacy() -> Option<Self> {
         let env = |name| std::env::var_os(name).filter(|value| !value.is_empty());
         let home = env("GIRDLE_HOME")
             .map(PathBuf::from)

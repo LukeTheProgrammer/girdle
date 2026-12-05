@@ -130,6 +130,9 @@ pub enum StoreError {
     #[error("API key cannot be empty")]
     EmptyKey,
 
+    #[error("{0:?} is not a valid variable name: use letters, digits and _")]
+    BadSecretName(String),
+
     #[error("OS keyring unavailable: {0}")]
     KeyringUnavailable(String),
 
@@ -203,18 +206,39 @@ fn map_keyring_err(err: keyring::v1::Error) -> StoreError {
 }
 
 /// Reads and writes provider keys using the OS keyring, with a `0600` file fallback.
+///
+/// A store belongs to one environment: its keyring entries are named `<environment>:<name>`
+/// and its fallback file lives in the environment's folder, so environments never see each
+/// other's keys.
 pub struct CredentialStore {
     keyring: Option<Box<dyn KeyringBackend>>,
     fallback_path: Option<PathBuf>,
+    /// Prefix of keyring entry names, such as `stenovate`. `None` for the entries Girdle
+    /// used before environments existed.
+    namespace: Option<String>,
 }
 
 impl CredentialStore {
-    /// The default store: OS keyring plus `$GIRDLE_HOME/credentials.json` (or
-    /// `~/.local/share/girdle/credentials.json`) as a headless fallback.
-    pub fn from_env() -> Self {
+    /// The store of the environment `name`, whose files live in `dir`.
+    ///
+    /// `GIRDLE_KEYRING=file` skips the OS keyring and keeps keys only in the private
+    /// fallback file, for machines without a keyring service.
+    pub fn for_environment(name: &str, dir: &Path) -> Self {
         CredentialStore {
-            keyring: Some(Box::new(OsKeyring)),
+            keyring: os_keyring(),
+            fallback_path: Some(dir.join("credentials.json")),
+            namespace: Some(name.to_owned()),
+        }
+    }
+
+    /// The store Girdle used before environments: keyring entries named after the provider
+    /// alone, and `~/.local/share/girdle/credentials.json`. Only read when moving keys into
+    /// an environment.
+    pub fn legacy() -> Self {
+        CredentialStore {
+            keyring: os_keyring(),
             fallback_path: default_credentials_path(),
+            namespace: None,
         }
     }
 
@@ -226,18 +250,98 @@ impl CredentialStore {
         CredentialStore {
             keyring,
             fallback_path,
+            namespace: None,
         }
+    }
+
+    /// The same store under another environment name (for tests).
+    pub fn with_namespace(mut self, namespace: &str) -> Self {
+        self.namespace = Some(namespace.to_owned());
+        self
     }
 
     pub fn fallback_path(&self) -> Option<&Path> {
         self.fallback_path.as_deref()
     }
 
+    /// The keyring entry name for `name`.
+    fn account(&self, name: &str) -> String {
+        match &self.namespace {
+            Some(namespace) => format!("{namespace}:{name}"),
+            None => name.to_owned(),
+        }
+    }
+
     /// Loads the key for `provider`, checking the OS keyring first, then the fallback file.
     pub fn load(&self, provider: &str) -> Result<Option<(SecretString, SecretSource)>, StoreError> {
         let provider = normalize_provider(provider)?;
+        self.load_entry(&provider)
+    }
+
+    /// Saves `secret` for `provider`. Uses the OS keyring when available, else falls back
+    /// to a `0600` file.
+    pub fn save(&self, provider: &str, secret: &SecretString) -> Result<SavedTo, StoreError> {
+        let provider = normalize_provider(provider)?;
+        self.save_entry(&provider, secret)
+    }
+
+    /// Removes stored credentials for `provider` from both the OS keyring and fallback file.
+    pub fn delete(&self, provider: &str) -> Result<bool, StoreError> {
+        let provider = normalize_provider(provider)?;
+        self.delete_entry(&provider)
+    }
+
+    /// Loads a secret environment variable for the bash tool, such as `GH_TOKEN`.
+    pub fn load_secret(&self, name: &str) -> Result<Option<SecretString>, StoreError> {
+        Ok(self
+            .load_entry(&secret_entry(name)?)?
+            .map(|(secret, _)| secret))
+    }
+
+    /// Saves a secret environment variable for the bash tool.
+    pub fn save_secret(&self, name: &str, secret: &SecretString) -> Result<SavedTo, StoreError> {
+        self.save_entry(&secret_entry(name)?, secret)
+    }
+
+    /// Deletes a secret environment variable.
+    pub fn delete_secret(&self, name: &str) -> Result<bool, StoreError> {
+        self.delete_entry(&secret_entry(name)?)
+    }
+
+    /// Copies every provider key, and the named secrets, into `to`. Returns what was copied.
+    pub fn copy_to(
+        &self,
+        to: &CredentialStore,
+        secrets: &[String],
+    ) -> Result<Vec<String>, StoreError> {
+        let mut copied = Vec::new();
+        let names = PROVIDERS.iter().map(|p| (*p).to_owned()).chain(
+            secrets
+                .iter()
+                .map(|s| secret_entry(s))
+                .collect::<Result<Vec<_>, _>>()?,
+        );
+        for name in names {
+            if let Some((secret, _)) = self.load_entry(&name)? {
+                to.save_entry(&name, &secret)?;
+                copied.push(name);
+            }
+        }
+        Ok(copied)
+    }
+
+    /// Deletes every provider key and the named secrets.
+    pub fn delete_everything(&self, secrets: &[String]) -> Result<(), StoreError> {
+        self.delete_all()?;
+        for name in secrets {
+            self.delete_secret(name)?;
+        }
+        Ok(())
+    }
+
+    fn load_entry(&self, name: &str) -> Result<Option<(SecretString, SecretSource)>, StoreError> {
         if let Some(keyring) = &self.keyring {
-            match keyring.get(&provider) {
+            match keyring.get(&self.account(name)) {
                 Ok(Some(secret)) if !secret.expose().trim().is_empty() => {
                     return Ok(Some((secret, SecretSource::Keyring)));
                 }
@@ -247,28 +351,25 @@ impl CredentialStore {
             }
         }
         if let Some(path) = &self.fallback_path
-            && let Some(secret) = read_fallback_key(path, &provider)?
+            && let Some(secret) = read_fallback_key(path, name)?
         {
             return Ok(Some((secret, SecretSource::FallbackFile(path.clone()))));
         }
         Ok(None)
     }
 
-    /// Saves `secret` for `provider`. Uses the OS keyring when available, else falls back
-    /// to a `0600` file.
-    pub fn save(&self, provider: &str, secret: &SecretString) -> Result<SavedTo, StoreError> {
+    fn save_entry(&self, name: &str, secret: &SecretString) -> Result<SavedTo, StoreError> {
         if secret.expose().trim().is_empty() {
             return Err(StoreError::EmptyKey);
         }
-        let provider = normalize_provider(provider)?;
 
         let mut unavailable_reason = None;
         if let Some(keyring) = &self.keyring {
-            match keyring.set(&provider, secret) {
+            match keyring.set(&self.account(name), secret) {
                 Ok(()) => {
                     // Remove any stale fallback copy so only one source holds the secret.
                     if let Some(path) = &self.fallback_path {
-                        let _ = delete_fallback_key(path, &provider);
+                        let _ = delete_fallback_key(path, name);
                     }
                     return Ok(SavedTo::Keyring);
                 }
@@ -284,7 +385,7 @@ impl CredentialStore {
                 unavailable_reason.unwrap_or_else(|| "no fallback file path configured".into()),
             ));
         };
-        write_fallback_key(path, &provider, secret)?;
+        write_fallback_key(path, name, secret)?;
         Ok(SavedTo::FallbackFile {
             path: path.clone(),
             reason: unavailable_reason
@@ -292,19 +393,17 @@ impl CredentialStore {
         })
     }
 
-    /// Removes stored credentials for `provider` from both the OS keyring and fallback file.
-    pub fn delete(&self, provider: &str) -> Result<bool, StoreError> {
-        let provider = normalize_provider(provider)?;
+    fn delete_entry(&self, name: &str) -> Result<bool, StoreError> {
         let mut removed = false;
         if let Some(keyring) = &self.keyring {
-            match keyring.delete(&provider) {
+            match keyring.delete(&self.account(name)) {
                 Ok(deleted) => removed |= deleted,
                 Err(StoreError::KeyringUnavailable(_)) => {}
                 Err(err) => return Err(err),
             }
         }
         if let Some(path) = &self.fallback_path {
-            removed |= delete_fallback_key(path, &provider)?;
+            removed |= delete_fallback_key(path, name)?;
         }
         Ok(removed)
     }
@@ -351,14 +450,35 @@ impl CredentialStore {
         }
         Ok(out)
     }
+}
 
-    pub fn status(&self) -> Result<Vec<CredentialStatus>, StoreError> {
-        self.status_with_env(|name| std::env::var(name).ok())
+/// The OS keyring, unless `GIRDLE_KEYRING=file` turns it off.
+fn os_keyring() -> Option<Box<dyn KeyringBackend>> {
+    let off = std::env::var("GIRDLE_KEYRING").is_ok_and(|value| value.trim() == "file");
+    (!off).then(|| Box::new(OsKeyring) as Box<dyn KeyringBackend>)
+}
+
+/// The entry name of a secret environment variable, after checking the name.
+fn secret_entry(name: &str) -> Result<String, StoreError> {
+    if is_env_var_name(name) {
+        Ok(format!("secret:{name}"))
+    } else {
+        Err(StoreError::BadSecretName(name.to_owned()))
     }
 }
 
-/// `$GIRDLE_HOME/credentials.json`, `$XDG_DATA_HOME/girdle/credentials.json`, or
-/// `~/.local/share/girdle/credentials.json`.
+/// Whether `name` can be an environment variable name: letters, digits and `_`, not
+/// starting with a digit.
+pub fn is_env_var_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Where keys were kept before environments: `$GIRDLE_HOME/credentials.json`,
+/// `$XDG_DATA_HOME/girdle/credentials.json`, or `~/.local/share/girdle/credentials.json`.
 pub fn default_credentials_path() -> Option<PathBuf> {
     let env = |name| std::env::var_os(name).filter(|value| !value.is_empty());
     let home = env("GIRDLE_HOME")
@@ -664,6 +784,43 @@ mod tests {
             err,
             StoreError::InsecurePermissions { mode: 0o644, .. }
         ));
+    }
+
+    #[test]
+    fn environments_keep_separate_keys_and_secrets() {
+        let shared = std::sync::Arc::new(MemoryKeyring::working());
+        struct Shared(std::sync::Arc<MemoryKeyring>);
+        impl KeyringBackend for Shared {
+            fn get(&self, p: &str) -> Result<Option<SecretString>, StoreError> {
+                self.0.get(p)
+            }
+            fn set(&self, p: &str, s: &SecretString) -> Result<(), StoreError> {
+                self.0.set(p, s)
+            }
+            fn delete(&self, p: &str) -> Result<bool, StoreError> {
+                self.0.delete(p)
+            }
+        }
+        let a = CredentialStore::with_backends(Some(Box::new(Shared(shared.clone()))), None)
+            .with_namespace("a");
+        let b = CredentialStore::with_backends(Some(Box::new(Shared(shared.clone()))), None)
+            .with_namespace("b");
+        a.save("groq", &SecretString::new("key-a")).unwrap();
+        assert!(b.load("groq").unwrap().is_none());
+        assert!(shared.entries.lock().unwrap().contains_key("a:groq"));
+
+        a.save_secret("GH_TOKEN", &SecretString::new("gh-a"))
+            .unwrap();
+        assert_eq!(a.load_secret("GH_TOKEN").unwrap().unwrap().expose(), "gh-a");
+        assert!(b.load_secret("GH_TOKEN").unwrap().is_none());
+        assert!(a.save_secret("BAD NAME", &SecretString::new("x")).is_err());
+
+        let copied = a.copy_to(&b, &["GH_TOKEN".to_owned()]).unwrap();
+        assert_eq!(copied, vec!["groq", "secret:GH_TOKEN"]);
+        assert_eq!(b.load("groq").unwrap().unwrap().0.expose(), "key-a");
+        a.delete_everything(&["GH_TOKEN".to_owned()]).unwrap();
+        assert!(a.load("groq").unwrap().is_none());
+        assert!(a.load_secret("GH_TOKEN").unwrap().is_none());
     }
 
     #[test]

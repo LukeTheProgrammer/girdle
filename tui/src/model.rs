@@ -11,7 +11,6 @@ use ratatui::{TerminalOptions, Viewport};
 use crate::auth::read_masked;
 use crate::cli::ModelCommand;
 use crate::picker::{Outcome, Picker, annotate, load_platforms, resolve_all};
-use girdle_core::usage::UsageStore;
 
 /// The most rows the picker takes on the command line.
 const MAX_HEIGHT: u16 = 20;
@@ -35,7 +34,7 @@ pub async fn run_command(command: ModelCommand, mut settings: Settings) -> Resul
                 .transpose()
                 .map_err(|err| err.to_string())?;
             let path = settings
-                .update_file(|file| {
+                .update_environment(|file| {
                     file.model = Some(model.clone());
                     if provider.is_some() {
                         file.provider = provider.clone();
@@ -57,7 +56,7 @@ pub async fn run_command(command: ModelCommand, mut settings: Settings) -> Resul
         }
         ModelCommand::Unset => {
             let path = settings
-                .update_file(|file| {
+                .update_environment(|file| {
                     file.model = None;
                     file.provider = None;
                 })
@@ -75,13 +74,13 @@ pub async fn run_command(command: ModelCommand, mut settings: Settings) -> Resul
 /// Shows the picker until the user chooses a model or cancels. Choosing a provider without a
 /// key asks for the key, saves it, and shows the picker again.
 async fn pick(mut settings: Settings) -> Result<(), String> {
-    let store = CredentialStore::from_env();
+    let store = crate::envs::credentials(&settings)?;
     loop {
         let (current_provider, current_model) = resolve_current(&store, &settings);
 
         eprintln!("Loading model lists…");
         let mut platforms = load_platforms(resolve_all(&store, &settings)).await;
-        let usage = UsageStore::beside(settings.path()).load();
+        let usage = crate::envs::usage(&settings).load();
         annotate(&mut platforms, &usage, girdle_core::usage::now());
         let mut picker = Picker::loading(current_provider, current_model);
         picker.set_platforms(platforms);
@@ -89,7 +88,7 @@ async fn pick(mut settings: Settings) -> Result<(), String> {
         match run_picker(picker).map_err(|err| format!("cannot use the terminal: {err}"))? {
             Outcome::Use { provider, model } => {
                 let path = settings
-                    .update_file(|file| {
+                    .update_environment(|file| {
                         file.model = Some(model.clone());
                         file.provider = Some(provider.clone());
                     })
@@ -180,7 +179,7 @@ fn warn_if_overridden(settings: &Settings, name: &str) {
 
 /// Prints the provider and model Girdle would start with, and where each comes from.
 fn show(settings: &Settings) -> Result<(), String> {
-    let store = CredentialStore::from_env();
+    let store = crate::envs::credentials(settings)?;
     let resolved = match Provider::resolve_with(Some(&store), |name| settings.var(name)) {
         Ok(resolved) => Some(resolved),
         Err(ProviderError::NoKey) => None,
@@ -193,22 +192,23 @@ fn show(settings: &Settings) -> Result<(), String> {
     let model_source = settings
         .source_of("GIRDLE_MODEL")
         .unwrap_or_else(|| "the provider's default".to_owned());
-    println!("Model:    {} (from {model_source})", config.model);
+    println!("Environment: {}", settings.environment_name());
+    println!("Model:       {} (from {model_source})", config.model);
     match &resolved {
         Some(resolved) => {
             let provider_source = settings
                 .source_of("GIRDLE_PROVIDER")
                 .unwrap_or_else(|| "the available API keys".to_owned());
             println!(
-                "Provider: {} (from {provider_source})",
+                "Provider:    {} (from {provider_source})",
                 resolved.provider.label()
             );
-            println!("Key:      {}", resolved.source);
+            println!("Key:         {}", resolved.source);
         }
-        None => println!("Provider: none yet; run `girdle auth login` or `girdle auth set`"),
+        None => println!("Provider:    none yet; run `girdle auth login` or `girdle auth set`"),
     }
     if let Some(path) = settings.path() {
-        println!("Settings: {}", path.display());
+        println!("Settings:    {}", path.display());
     }
     Ok(())
 }

@@ -28,7 +28,7 @@ pub type LoginResult = Result<SecretString, String>;
 
 /// Runs a `girdle auth ...` subcommand outside the TUI.
 pub async fn run_command(command: AuthCommand, settings: &Settings) -> Result<(), String> {
-    let store = CredentialStore::from_env();
+    let store = crate::envs::credentials(settings)?;
     match command {
         AuthCommand::Login => {
             let pending = PendingOAuth::start().await.map_err(|err| err.to_string())?;
@@ -44,7 +44,7 @@ pub async fn run_command(command: AuthCommand, settings: &Settings) -> Result<()
                 .save("openrouter", &key)
                 .map_err(|err| err.to_string())?;
             println!("Logged in. {}", saved_message("openrouter", &saved));
-            if let Some(warning) = env_override_warning("openrouter") {
+            if let Some(warning) = env_override_warning("openrouter", settings) {
                 println!("{warning}");
             }
             Ok(())
@@ -63,7 +63,7 @@ pub async fn run_command(command: AuthCommand, settings: &Settings) -> Result<()
             let kind = named.unwrap_or_else(|| infer_provider(key.expose(), None));
             let saved = store.save(&kind, &key).map_err(|err| err.to_string())?;
             println!("{}", saved_message(&kind, &saved));
-            if let Some(warning) = env_override_warning(&kind) {
+            if let Some(warning) = env_override_warning(&kind, settings) {
                 println!("{warning}");
             }
             Ok(())
@@ -172,7 +172,11 @@ fn saved_message(provider: &str, saved: &SavedTo) -> String {
 }
 
 /// The environment variable that would win over a stored key for `provider`, if one is set.
-fn env_override(provider: &str) -> Option<&'static str> {
+/// Only the default environment reads keys from the shell.
+fn env_override(provider: &str, settings: &Settings) -> Option<&'static str> {
+    if !settings.is_default_environment() {
+        return None;
+    }
     let set = |name: &str| std::env::var(name).is_ok_and(|value| !value.trim().is_empty());
     if set("GIRDLE_API_KEY") {
         return Some("GIRDLE_API_KEY");
@@ -181,8 +185,8 @@ fn env_override(provider: &str) -> Option<&'static str> {
     set(var).then_some(var)
 }
 
-fn env_override_warning(provider: &str) -> Option<String> {
-    env_override(provider).map(|var| {
+fn env_override_warning(provider: &str, settings: &Settings) -> Option<String> {
+    env_override(provider, settings).map(|var| {
         format!(
             "Note: {var} is set in your environment, and it wins over the stored key when \
              Girdle starts. Remove it (for example from ~/.bashrc) to use the stored key."
@@ -197,7 +201,9 @@ fn status_lines(
     settings: &Settings,
 ) -> Result<Vec<String>, String> {
     let mut lines = Vec::new();
-    let entries = store.status().map_err(|err| err.to_string())?;
+    let entries = store
+        .status_with_env(|name| settings.var(name))
+        .map_err(|err| err.to_string())?;
     if entries.is_empty() {
         lines.push("No API keys found. Use `girdle auth login` or `girdle auth set`.".to_owned());
     } else {
@@ -263,7 +269,7 @@ impl AuthController {
     ) {
         let (login_tx, login_rx) = mpsc::channel(1);
         let (picker_tx, picker_rx) = mpsc::channel(1);
-        let usage = UsageStore::beside(settings.path());
+        let usage = crate::envs::usage(&settings);
         let controller = AuthController {
             store,
             usage,
@@ -386,7 +392,7 @@ impl AuthController {
             resolved.source
         ));
         if persist {
-            let saved = self.settings.update_file(|file| {
+            let saved = self.settings.update_environment(|file| {
                 file.model = Some(model.clone());
                 file.provider = Some(kind.clone());
             });
@@ -479,7 +485,7 @@ impl AuthController {
                 return None;
             }
         };
-        if let Some(warning) = env_override_warning(kind) {
+        if let Some(warning) = env_override_warning(kind, &self.settings) {
             app.notice(warning);
         }
         Some(source)

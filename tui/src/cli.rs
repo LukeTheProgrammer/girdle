@@ -10,6 +10,7 @@ Options:
   -r, --resume <id>     Continue a saved session, by id or file path
       --sessions        List saved sessions and exit
       --no-save         Do not save this session
+  -e, --env <name>      Use this environment (any command; default: default_environment)
   -m, --model <id>      Use this model for this run
   -p, --provider <name> Use this provider for this run: openrouter, groq, gemini,
                         cerebras, ollama, anthropic, openai or openai-compatible
@@ -122,6 +123,28 @@ pub enum Resume {
     Latest,
     /// A session id or file path.
     Session(String),
+}
+
+/// Takes `--env <name>` (or `-e <name>`, `--env=<name>`) out of the arguments, wherever it
+/// is, so every command accepts it.
+pub fn split_env(args: Vec<String>) -> Result<(Option<String>, Vec<String>), String> {
+    let mut env = None;
+    let mut rest = Vec::with_capacity(args.len());
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        if arg == "--env" || arg == "-e" {
+            let name = args
+                .next()
+                .filter(|name| !name.trim().is_empty())
+                .ok_or_else(|| format!("{arg} needs an environment name"))?;
+            env = Some(name);
+        } else if let Some(name) = arg.strip_prefix("--env=") {
+            env = Some(name.to_owned());
+        } else {
+            rest.push(arg);
+        }
+    }
+    Ok((env, rest))
 }
 
 /// Parses the arguments after the program name.
@@ -311,6 +334,21 @@ mod tests {
         assert!(parse_args(&["--resume"]).is_err());
         assert!(parse_args(&["--bogus"]).is_err());
         assert!(parse_args(&["auth", "bogus"]).is_err());
+    }
+
+    #[test]
+    fn env_is_taken_out_of_any_command() {
+        let args = |list: &[&str]| list.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            split_env(args(&["auth", "--env", "work", "set", "groq"])),
+            Ok((Some("work".into()), args(&["auth", "set", "groq"])))
+        );
+        assert_eq!(
+            split_env(args(&["--env=home", "-c"])),
+            Ok((Some("home".into()), args(&["-c"])))
+        );
+        assert_eq!(split_env(args(&["-c"])), Ok((None, args(&["-c"]))));
+        assert!(split_env(args(&["--env"])).is_err());
     }
 
     #[test]

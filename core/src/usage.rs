@@ -355,12 +355,10 @@ pub struct UsageStore {
 }
 
 impl UsageStore {
-    /// `usage.json` next to the settings file (by default `~/.girdle/usage.json`).
-    pub fn beside(settings_path: Option<&Path>) -> Self {
+    /// `usage.json` in `dir`, an environment's folder.
+    pub fn in_dir(dir: Option<&Path>) -> Self {
         UsageStore {
-            path: settings_path
-                .and_then(Path::parent)
-                .map(|dir| dir.join("usage.json")),
+            path: dir.map(|dir| dir.join("usage.json")),
         }
     }
 
@@ -538,7 +536,7 @@ mod tests {
     #[test]
     fn the_store_round_trips() {
         let dir = tempfile::tempdir().unwrap();
-        let store = UsageStore::beside(Some(&dir.path().join("settings.json")));
+        let store = UsageStore::in_dir(Some(dir.path()));
         assert_eq!(store.load(), Usage::default());
         store
             .record(&UsageReport::Limited {

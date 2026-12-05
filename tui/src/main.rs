@@ -12,6 +12,7 @@ mod app;
 mod auth;
 mod cli;
 mod complete;
+mod envs;
 mod history;
 mod input;
 mod model;
@@ -30,8 +31,8 @@ use girdle_core::credentials::normalize_provider;
 use girdle_core::session::{Session, SessionStore};
 use girdle_core::transcript::transcript;
 use girdle_core::{
-    AgentConfig, AgentHandle, Conversation, CredentialStore, Provider, ProviderError, Settings,
-    UserCommand, spawn_agent, tools,
+    AgentConfig, AgentHandle, Conversation, Provider, ProviderError, Settings, UserCommand,
+    spawn_agent, tools,
 };
 use ratatui::widgets::{Paragraph, Widget, Wrap};
 use ratatui::{DefaultTerminal, TerminalOptions, Viewport};
@@ -46,17 +47,19 @@ const VIEWPORT_HEIGHT: u16 = 12;
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let command = match cli::parse(std::env::args().skip(1)) {
-        Ok(command) => command,
+    let parsed = cli::split_env(std::env::args().skip(1).collect())
+        .and_then(|(env, args)| Ok((env, cli::parse(args)?)));
+    let (env, command) = match parsed {
+        Ok(parsed) => parsed,
         Err(message) => {
             eprintln!("girdle: {message}\n\n{}", cli::USAGE);
             return ExitCode::from(2);
         }
     };
-    let settings = match Settings::load() {
+    let settings = match load_settings(env.as_deref()) {
         Ok(settings) => settings,
-        Err(err) => {
-            eprintln!("girdle: {err}");
+        Err(message) => {
+            eprintln!("girdle: {message}");
             return ExitCode::FAILURE;
         }
     };
@@ -65,7 +68,7 @@ async fn main() -> ExitCode {
             println!("{}", cli::USAGE);
             Ok(())
         }
-        Command::ListSessions => list_sessions(),
+        Command::ListSessions => list_sessions(&settings),
         Command::Auth(command) => auth::run_command(command, &settings).await,
         Command::Model(command) => model::run_command(command, settings).await,
         Command::Run(options) => run_app(options, settings).await,
@@ -77,6 +80,19 @@ async fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Loads the settings, sets up environments on the first run, and selects `env` (or the
+/// default environment).
+fn load_settings(env: Option<&str>) -> Result<Settings, String> {
+    let mut settings = Settings::load().map_err(|err| err.to_string())?;
+    if let Some(note) = envs::migrate(&mut settings)? {
+        eprintln!("girdle: {note}");
+    }
+    settings
+        .select_environment(env)
+        .map_err(|err| err.to_string())?;
+    Ok(settings)
 }
 
 /// Sets everything up, runs the TUI, and says how to resume afterwards.
@@ -98,7 +114,7 @@ async fn run_app(options: RunOptions, mut settings: Settings) -> Result<(), Stri
 
     // Check the setup before taking over the terminal, so errors print normally. With no
     // key at all the TUI still starts, so the user can run /login or /auth.
-    let store = CredentialStore::from_env();
+    let store = envs::credentials(&settings)?;
     let resolved = match Provider::resolve_with(Some(&store), |name| settings.var(name)) {
         Ok(resolved) => Some(resolved),
         Err(ProviderError::NoKey) => None,
@@ -107,11 +123,13 @@ async fn run_app(options: RunOptions, mut settings: Settings) -> Result<(), Stri
     let config = AgentConfig::from_vars(resolved.as_ref().map(|r| &r.provider), |name| {
         settings.var(name)
     })?;
-    let (conversation, resumed) = open_conversation(&resume, save, &config.model)?;
+    let sessions = envs::sessions(&settings)?;
+    let (conversation, resumed) = open_conversation(&sessions, &resume, save, &config.model)?;
     let session_path = conversation.session.as_ref().map(|s| s.path().to_owned());
 
     let tools = tools::default_tools();
     let mut app = App::new(config.model.clone());
+    app.environment = Some(settings.environment_name().to_owned());
     if let Some(id) = &resumed {
         app.show_transcript(transcript(&conversation.history, &tools));
         app.notice(format!("Resumed session {id}."));
@@ -158,21 +176,17 @@ async fn run_app(options: RunOptions, mut settings: Settings) -> Result<(), Stri
 /// Finds the conversation to start with. Returns it, and the id of the session it
 /// resumed, if any.
 fn open_conversation(
+    store: &SessionStore,
     resume: &Resume,
     save: bool,
     model: &str,
 ) -> Result<(Conversation, Option<String>), String> {
-    let store = SessionStore::from_env();
     let cwd = std::env::current_dir()
         .map_err(|err| format!("cannot read the current directory: {err}"))?;
 
     let path: PathBuf = match resume {
         Resume::New => {
-            let session = if save {
-                store.map(|store| store.create(&cwd, model))
-            } else {
-                None
-            };
+            let session = save.then(|| store.create(&cwd, model));
             return Ok((
                 Conversation {
                     history: Vec::new(),
@@ -182,7 +196,6 @@ fn open_conversation(
             ));
         }
         Resume::Latest => {
-            let store = store.ok_or("cannot find a home directory for saved sessions")?;
             let latest = store
                 .latest_in(&cwd)
                 .map_err(|err| format!("cannot read {}: {err}", store.dir().display()))?;
@@ -190,9 +203,14 @@ fn open_conversation(
                 .ok_or_else(|| format!("no saved session was started in {}", cwd.display()))?
                 .path
         }
+        // Only this environment's sessions, so a conversation never moves between
+        // environments.
         Resume::Session(id) => store
-            .and_then(|store| store.find(id))
-            .ok_or_else(|| format!("no saved session {id}; see girdle --sessions"))?,
+            .find(id)
+            .filter(|path| path.starts_with(store.dir()))
+            .ok_or_else(|| {
+                format!("no saved session {id} in this environment; see girdle --sessions")
+            })?,
     };
 
     let (session, history) =
@@ -203,9 +221,8 @@ fn open_conversation(
 }
 
 /// Prints the saved sessions, newest first.
-fn list_sessions() -> Result<(), String> {
-    let store =
-        SessionStore::from_env().ok_or("cannot find a home directory for saved sessions")?;
+fn list_sessions(settings: &Settings) -> Result<(), String> {
+    let store = envs::sessions(settings)?;
     let sessions = store
         .list()
         .map_err(|err| format!("cannot read {}: {err}", store.dir().display()))?;
