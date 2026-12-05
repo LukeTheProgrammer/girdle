@@ -1,8 +1,12 @@
 //! Girdle's terminal front end.
 //!
-//! It uses an inline viewport: a small fixed-height area at the bottom of the terminal shows
-//! what is still changing (the streaming reply, the tool sidebar, the input box), and every
-//! finished message is printed above it into the terminal's normal scrollback.
+//! By default it takes the whole terminal (the alternate screen): the conversation scrolls in
+//! a pane at the top, with the tool sidebar beside it and the input box below.
+//!
+//! With `--inline` it uses an inline viewport instead: a small fixed-height area at the
+//! bottom of the terminal shows what is still changing (the streaming reply, the tool
+//! sidebar, the input box), and every finished message is printed above it into the
+//! terminal's normal scrollback.
 
 mod app;
 mod auth;
@@ -52,7 +56,11 @@ async fn main() -> ExitCode {
         }
         Command::ListSessions => list_sessions(),
         Command::Auth(command) => auth::run_command(command).await,
-        Command::Run { resume, save } => run_app(resume, save).await,
+        Command::Run {
+            resume,
+            save,
+            inline,
+        } => run_app(resume, save, inline).await,
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -64,7 +72,7 @@ async fn main() -> ExitCode {
 }
 
 /// Sets everything up, runs the TUI, and says how to resume afterwards.
-async fn run_app(resume: Resume, save: bool) -> Result<(), String> {
+async fn run_app(resume: Resume, save: bool, inline: bool) -> Result<(), String> {
     // Check the setup before taking over the terminal, so errors print normally. With no
     // key at all the TUI still starts, so the user can run /login or /auth.
     let store = CredentialStore::from_env();
@@ -99,8 +107,8 @@ async fn run_app(resume: Resume, save: bool) -> Result<(), String> {
     );
 
     let (guard, mut terminal) =
-        TerminalGuard::new().map_err(|err| format!("cannot set up the terminal: {err}"))?;
-    let result = run(&mut terminal, app, agent, auth, login_results).await;
+        TerminalGuard::new(inline).map_err(|err| format!("cannot set up the terminal: {err}"))?;
+    let result = run(&mut terminal, app, agent, auth, login_results, inline).await;
     // Clear the viewport so the shell prompt comes back below the conversation.
     let _ = terminal.clear();
     drop(guard);
@@ -196,19 +204,26 @@ async fn run(
     mut agent: AgentHandle,
     mut auth: AuthController,
     mut login_results: mpsc::Receiver<LoginResult>,
+    inline: bool,
 ) -> std::io::Result<()> {
     let mut keys = spawn_key_reader();
 
     loop {
-        print_history(terminal, &mut app)?;
-        terminal.draw(|frame| ui::draw(frame, &app))?;
+        flush_history(terminal, &mut app, inline)?;
+        terminal.draw(|frame| {
+            if inline {
+                ui::draw(frame, &app);
+            } else {
+                ui::draw_fullscreen(frame, &app);
+            }
+        })?;
 
         tokio::select! {
             event = agent.events.recv() => match event {
                 Some(event) => app.on_agent_event(event),
                 // The agent task ended without being asked to, which means it panicked.
                 None => {
-                    print_history(terminal, &mut app)?;
+                    flush_history(terminal, &mut app, inline)?;
                     return Err(std::io::Error::other("the agent stopped unexpectedly"));
                 }
             },
@@ -242,7 +257,7 @@ async fn run(
         }
     }
 
-    print_history(terminal, &mut app)?;
+    flush_history(terminal, &mut app, inline)?;
     // Ignore the errors: the agent may already have stopped, which is what we want.
     let _ = agent.commands.send(UserCommand::Shutdown).await;
     let _ = agent.task.await;
@@ -264,12 +279,18 @@ async fn send_all(agent: &AgentHandle, commands: Vec<UserCommand>) -> Result<(),
 struct TerminalGuard;
 
 impl TerminalGuard {
-    fn new() -> std::io::Result<(TerminalGuard, DefaultTerminal)> {
+    /// Sets up the terminal: the whole screen (the alternate screen, which is put back on
+    /// exit), or with `inline`, a viewport at the bottom of the normal screen.
+    fn new(inline: bool) -> std::io::Result<(TerminalGuard, DefaultTerminal)> {
         // Made first, so a failure below still restores whatever was already changed.
         let guard = TerminalGuard;
-        let terminal = ratatui::try_init_with_options(TerminalOptions {
-            viewport: Viewport::Inline(VIEWPORT_HEIGHT),
-        })?;
+        let terminal = if inline {
+            ratatui::try_init_with_options(TerminalOptions {
+                viewport: Viewport::Inline(VIEWPORT_HEIGHT),
+            })?
+        } else {
+            ratatui::try_init()?
+        };
 
         // Paste arrives as one event instead of keystrokes, so a newline in it doesn't send.
         execute!(stdout(), EnableBracketedPaste)?;
@@ -314,6 +335,21 @@ fn spawn_key_reader() -> mpsc::Receiver<std::io::Result<Event>> {
         }
     });
     rx
+}
+
+/// Moves finished cells out of the live area: into the scrollback above the viewport in
+/// inline mode, or into the conversation pane in fullscreen mode.
+fn flush_history(
+    terminal: &mut DefaultTerminal,
+    app: &mut App,
+    inline: bool,
+) -> std::io::Result<()> {
+    if inline {
+        print_history(terminal, app)
+    } else {
+        app.keep_history();
+        Ok(())
+    }
 }
 
 /// Writes finished cells above the viewport, into the terminal's scrollback.

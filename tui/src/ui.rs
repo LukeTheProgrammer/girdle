@@ -1,4 +1,8 @@
-//! Draws the inline viewport: the live reply, the tool sidebar and the input box.
+//! Draws the screen. [`draw`] fills the inline viewport: the live reply, the tool sidebar
+//! and the input box. [`draw_fullscreen`] fills the whole terminal and adds the scrolling
+//! conversation, with approvals and login prompts in a panel above the input box.
+//!
+//! Inline:
 //!
 //! ```text
 //! ┌ live reply / approval ───────────┐│ Tools
@@ -17,8 +21,14 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Padding, Paragraph, Wrap};
 
 use crate::app::{App, AuthPrompt, ToolState};
+use crate::history::HistoryCell;
 use crate::input::InputLayout;
 use crate::text::sanitize;
+
+/// Height of the approval panel in fullscreen mode, borders included.
+const APPROVAL_HEIGHT: u16 = 5;
+/// Height of the login panel in fullscreen mode, borders included.
+const AUTH_HEIGHT: u16 = 7;
 
 /// Width of the tool sidebar, border included.
 const SIDEBAR_WIDTH: u16 = 34;
@@ -53,16 +63,106 @@ pub fn draw(frame: &mut Frame, app: &App) {
     draw_input(frame, app, &layout, input);
 }
 
+/// Draws the fullscreen layout:
+///
+/// ```text
+/// conversation (scrolls)              │ Tools
+/// › your message                      │ ✓ read src/main.rs
+/// The reply so far...                 │
+/// ╭ Allow this? (only when asked) ─────────────╮
+/// ╰────────────────────────────────────────────╯
+/// ╭ girdle · model ────────────────────────────╮
+/// │ › your message                             │
+/// ╰────────────────────────────────────────────╯
+/// ```
+pub fn draw_fullscreen(frame: &mut Frame, app: &App) {
+    let area = frame.area();
+    let layout = app
+        .input
+        .layout(area.width.saturating_sub(INPUT_CHROME) as usize);
+    let input_rows = layout.rows.len().clamp(1, MAX_INPUT_ROWS);
+    let input_height = input_rows as u16 + 2;
+    let panel_height = if app.auth_prompt.is_some() {
+        AUTH_HEIGHT
+    } else if app.approval.is_some() {
+        APPROVAL_HEIGHT
+    } else {
+        0
+    };
+
+    let [main, panel, input] = Layout::vertical([
+        Constraint::Min(1),
+        Constraint::Length(panel_height),
+        Constraint::Length(input_height),
+    ])
+    .areas(area);
+    let [conversation, sidebar] =
+        Layout::horizontal([Constraint::Min(20), Constraint::Length(SIDEBAR_WIDTH)])
+            .spacing(1)
+            .areas(main);
+
+    draw_conversation(frame, app, conversation);
+    if app.auth_prompt.is_some() {
+        draw_auth(frame, app, panel);
+    } else if app.approval.is_some() {
+        draw_approval(frame, app, panel);
+    }
+    draw_sidebar(frame, app, sidebar);
+    draw_input(frame, app, &layout, input);
+}
+
+/// Every finished message, then the reply as it streams. Follows the end unless the user
+/// has scrolled up.
+fn draw_conversation(frame: &mut Frame, app: &App, area: Rect) {
+    let mut lines: Vec<Line> = app.log.iter().flat_map(HistoryCell::to_lines).collect();
+    if !app.live.is_empty() {
+        lines.extend(
+            sanitize(&app.live)
+                .lines()
+                .map(|line| Line::from(line.to_owned())),
+        );
+    } else if app.busy {
+        lines.push(Line::from("Working…".dim().italic()));
+    } else if lines.is_empty() {
+        lines.push(Line::from(idle_hint(app).dim()));
+    }
+
+    let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
+    let max_scroll = paragraph
+        .line_count(area.width)
+        .saturating_sub(area.height as usize);
+    app.max_scroll.set(max_scroll);
+    let top = app.scroll.map_or(max_scroll, |top| top.min(max_scroll));
+    let scroll = u16::try_from(top).unwrap_or(u16::MAX);
+    frame.render_widget(paragraph.scroll((scroll, 0)), area);
+
+    // Say there is more below while scrolled up.
+    let below = max_scroll - top;
+    if below > 0 && area.height > 0 {
+        let note = Line::from(format!(" ↓ {below} more lines · PgDn ").black().on_yellow())
+            .right_aligned();
+        let row = Rect::new(area.x, area.bottom() - 1, area.width, 1);
+        frame.render_widget(note, row);
+    }
+}
+
+/// What to show when there is nothing else.
+fn idle_hint(app: &App) -> &'static str {
+    if app.authenticated {
+        "Type a message and press Enter. Ctrl-C quits."
+    } else {
+        "No API key yet: type /login (OpenRouter, in the browser) or /auth."
+    }
+}
+
 /// The reply as it streams, scrolled so the newest text is visible.
 fn draw_live(frame: &mut Frame, app: &App, area: Rect) {
     let paragraph = if !app.live.is_empty() {
         Paragraph::new(sanitize(&app.live))
     } else if app.busy {
         Paragraph::new("Working…".dim().italic())
-    } else if !app.authenticated {
-        Paragraph::new("No API key yet: type /login (OpenRouter, in the browser) or /auth.".dim())
     } else {
-        Paragraph::new("Type a message and press Enter. Ctrl-C quits.".dim())
+        Paragraph::new(idle_hint(app).dim())
     }
     .wrap(Wrap { trim: false });
 
@@ -315,6 +415,59 @@ mod tests {
         let mut app = App::new("claude-opus-5-5");
         app.show_browser_login("https://openrouter.ai/auth?callback_url=x".into());
         insta::assert_snapshot!(render(&app));
+    }
+
+    fn render_fullscreen(app: &App) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(80, 16)).unwrap();
+        terminal.draw(|frame| draw_fullscreen(frame, app)).unwrap();
+        terminal.backend().to_string()
+    }
+
+    fn conversation(app: &mut App) {
+        for n in 1..=6 {
+            app.on_agent_event(girdle_core::AgentEvent::TextDelta(format!(
+                "reply line {n}\n"
+            )));
+        }
+        app.on_agent_event(girdle_core::AgentEvent::TurnFinished);
+        app.keep_history();
+    }
+
+    #[test]
+    fn fullscreen_shows_the_conversation_and_follows_the_end() {
+        let mut app = App::new("claude-opus-5-5");
+        app.log.push(HistoryCell::User("explain the build".into()));
+        conversation(&mut app);
+        app.busy = true;
+        app.live = "Streaming now".into();
+        app.activity = vec![tool("1", "read Cargo.toml", ToolState::Done)];
+        insta::assert_snapshot!(render_fullscreen(&app));
+    }
+
+    #[test]
+    fn fullscreen_scrolled_up_says_there_is_more() {
+        let mut app = App::new("claude-opus-5-5");
+        for _ in 0..4 {
+            conversation(&mut app);
+        }
+        render_fullscreen(&app); // learns how far it can scroll
+        app.scroll_by(-5);
+        let screen = render_fullscreen(&app);
+        assert!(screen.contains("↓ 5 more lines"));
+        insta::assert_snapshot!(screen);
+    }
+
+    #[test]
+    fn fullscreen_approval_opens_a_panel() {
+        let mut app = App::new("claude-opus-5-5");
+        app.log.push(HistoryCell::User("run the tests".into()));
+        app.busy = true;
+        app.activity = vec![tool("1", "$ cargo test", ToolState::AwaitingApproval)];
+        app.approval = Some(Approval {
+            id: "1".into(),
+            summary: "$ cargo test".into(),
+        });
+        insta::assert_snapshot!(render_fullscreen(&app));
     }
 
     #[test]

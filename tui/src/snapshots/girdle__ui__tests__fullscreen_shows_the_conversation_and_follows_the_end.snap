@@ -1,0 +1,21 @@
+---
+source: tui/src/ui.rs
+assertion_line: 444
+expression: render_fullscreen(&app)
+---
+"› explain the build                           │ Tools                           "
+"                                              │ ✓ read Cargo.toml               "
+"reply line 1                                  │                                 "
+"reply line 2                                  │                                 "
+"reply line 3                                  │                                 "
+"reply line 4                                  │                                 "
+"reply line 5                                  │                                 "
+"reply line 6                                  │                                 "
+"                                              │                                 "
+"Streaming now                                 │                                 "
+"                                              │                                 "
+"                                              │                                 "
+"                                              │                                 "
+"╭ girdle · claude-opus-5-5 ────────────────────────────────────────────────────╮"
+"│ ›                                                                            │"
+"╰─────────────────────────────────────────────────────── working · Esc cancels ╯"

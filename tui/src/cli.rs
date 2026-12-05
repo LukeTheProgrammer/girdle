@@ -9,6 +9,8 @@ Options:
   -r, --resume <id>     Continue a saved session, by id or file path
       --sessions        List saved sessions and exit
       --no-save         Do not save this session
+      --inline          Use the bottom of the terminal instead of the full screen, and
+                        print finished messages into the normal scrollback
   -h, --help            Show this help
 
 Auth subcommands:
@@ -32,7 +34,11 @@ Environment (overrides stored credentials):
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
-    Run { resume: Resume, save: bool },
+    Run {
+        resume: Resume,
+        save: bool,
+        inline: bool,
+    },
     Auth(AuthCommand),
     ListSessions,
     Help,
@@ -71,6 +77,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
 
     let mut resume = Resume::New;
     let mut save = true;
+    let mut inline = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-h" | "--help" => return Ok(Command::Help),
@@ -83,10 +90,15 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
                 resume = Resume::Session(id);
             }
             "--no-save" => save = false,
+            "--inline" => inline = true,
             other => return Err(format!("unknown argument: {other}")),
         }
     }
-    Ok(Command::Run { resume, save })
+    Ok(Command::Run {
+        resume,
+        save,
+        inline,
+    })
 }
 
 fn parse_auth(mut args: impl Iterator<Item = String>) -> Result<Command, String> {
@@ -149,7 +161,8 @@ mod tests {
             parse_args(&[]),
             Ok(Command::Run {
                 resume: Resume::New,
-                save: true
+                save: true,
+                inline: false,
             })
         );
     }
@@ -160,17 +173,27 @@ mod tests {
             parse_args(&["-c", "--no-save"]),
             Ok(Command::Run {
                 resume: Resume::Latest,
-                save: false
+                save: false,
+                inline: false,
             })
         );
         assert_eq!(
             parse_args(&["--resume", "20261205-054012"]),
             Ok(Command::Run {
                 resume: Resume::Session("20261205-054012".into()),
-                save: true
+                save: true,
+                inline: false,
             })
         );
         assert_eq!(parse_args(&["--sessions"]), Ok(Command::ListSessions));
+        assert_eq!(
+            parse_args(&["--inline"]),
+            Ok(Command::Run {
+                resume: Resume::New,
+                save: true,
+                inline: true,
+            })
+        );
     }
 
     #[test]

@@ -34,12 +34,19 @@ Girdle needs an API key for a model provider; see [API keys](#api-keys) and
 girdle
 ```
 
-Girdle uses an inline viewport: the bottom 12 rows of the terminal show the streaming reply,
-a tool sidebar and the input box, and finished messages are printed above it into normal
-scrollback. Enter sends; Alt+Enter (or Shift+Enter, where the terminal reports it) starts
-a new line, and pasted text keeps its line breaks. Esc or Ctrl-C stops the current turn,
-including a running command; Ctrl-C when idle clears the input, then quits. Before every write, edit and bash call it asks
-`Allow this?`: press `y` to allow, `n` or Esc to deny. Read runs without asking.
+Girdle takes over the whole terminal while it runs. The conversation scrolls in the main
+pane, with a sidebar listing tool calls and the input box at the bottom. Page Up and Page Down
+(or the arrow keys, or the mouse wheel in most terminals) scroll back through the
+conversation; sending a message jumps back to the end. Enter sends; Alt+Enter (or
+Shift+Enter, where the terminal reports it) starts a new line, and pasted text keeps its line
+breaks. Esc or Ctrl-C stops the current turn, including a running command; Ctrl-C when idle
+clears the input, then quits. Before every write, edit and bash call it asks `Allow this?`:
+press `y` to allow, `n` or Esc to deny. Read runs without asking inside the working
+directory, and asks for files outside it.
+
+`girdle --inline` uses only the bottom 12 rows of the terminal instead: they show the
+streaming reply, the tool sidebar and the input box, and finished messages are printed above
+into the terminal's normal scrollback, where they stay after Girdle exits.
 
 ### Sessions
 

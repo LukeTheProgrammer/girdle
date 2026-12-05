@@ -3,6 +3,8 @@
 //! Nothing here touches the terminal, so it can be tested without one. `main` feeds events
 //! in, sends the returned [`Action`]s to the agent, and draws the state with `ui::draw`.
 
+use std::cell::Cell;
+
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use girdle_core::transcript::TranscriptEntry;
 use girdle_core::{AgentEvent, SecretString, ToolCallId};
@@ -90,7 +92,16 @@ pub struct App {
     pub busy: bool,
     /// Finished cells waiting to be written to the scrollback.
     history: Vec<HistoryCell>,
+    /// In fullscreen mode, every finished cell so far, shown in the conversation pane.
+    pub log: Vec<HistoryCell>,
+    /// In fullscreen mode, the first conversation row shown, or `None` to follow the end.
+    pub scroll: Option<usize>,
+    /// The largest useful `scroll`, as of the last draw.
+    pub max_scroll: Cell<usize>,
 }
+
+/// Rows moved by Page Up and Page Down.
+const PAGE_ROWS: usize = 10;
 
 impl App {
     pub fn new(model: impl Into<String>) -> Self {
@@ -104,6 +115,9 @@ impl App {
             auth_prompt: None,
             busy: false,
             history: Vec::new(),
+            log: Vec::new(),
+            scroll: None,
+            max_scroll: Cell::new(0),
         }
     }
 
@@ -138,6 +152,21 @@ impl App {
     /// Adds a note to the scrollback.
     pub fn notice(&mut self, text: impl Into<String>) {
         self.history.push(HistoryCell::Notice(text.into()));
+    }
+
+    /// Moves the cells finished since the last call into [`App::log`], for fullscreen mode.
+    pub fn keep_history(&mut self) {
+        let finished = self.take_history();
+        self.log.extend(finished);
+    }
+
+    /// Scrolls the conversation pane by `rows`: negative is up, toward older messages.
+    /// Reaching the end goes back to following new output.
+    pub fn scroll_by(&mut self, rows: isize) {
+        let max = self.max_scroll.get();
+        let top = self.scroll.unwrap_or(max).min(max);
+        let top = top.saturating_add_signed(rows).min(max);
+        self.scroll = (top < max).then_some(top);
     }
 
     /// Hands over the cells finished since the last call, for printing to the scrollback.
@@ -249,6 +278,24 @@ impl App {
         }
 
         match key.code {
+            // Scroll the conversation (fullscreen mode). Terminals usually turn the mouse
+            // wheel into Up and Down in fullscreen apps, so it scrolls too.
+            KeyCode::PageUp => {
+                self.scroll_by(-(PAGE_ROWS as isize));
+                None
+            }
+            KeyCode::PageDown => {
+                self.scroll_by(PAGE_ROWS as isize);
+                None
+            }
+            KeyCode::Up => {
+                self.scroll_by(-1);
+                None
+            }
+            KeyCode::Down => {
+                self.scroll_by(1);
+                None
+            }
             KeyCode::Esc if self.busy => self.cancel(),
             // Alt+Enter or Shift+Enter starts a new line; Enter alone sends.
             KeyCode::Enter
@@ -396,6 +443,7 @@ impl App {
             return None;
         }
         self.history.push(HistoryCell::User(text.clone()));
+        self.scroll = None;
         self.busy = true;
         Some(Action::Submit(text))
     }
@@ -672,6 +720,28 @@ mod tests {
             app.on_key(press(KeyCode::Enter)),
             Some(Action::Submit("line one\nline two\nthree".into()))
         );
+    }
+
+    #[test]
+    fn scrolling_stops_at_the_ends_and_follows_new_output_again() {
+        let mut app = App::new("m");
+        app.max_scroll.set(25);
+        app.on_key(press(KeyCode::PageUp));
+        assert_eq!(app.scroll, Some(15));
+        app.on_key(press(KeyCode::PageUp));
+        app.on_key(press(KeyCode::PageUp));
+        assert_eq!(app.scroll, Some(0));
+        app.on_key(press(KeyCode::Down));
+        assert_eq!(app.scroll, Some(1));
+        app.on_key(press(KeyCode::PageDown));
+        app.on_key(press(KeyCode::PageDown));
+        app.on_key(press(KeyCode::PageDown));
+        assert_eq!(app.scroll, None);
+
+        app.on_key(press(KeyCode::PageUp));
+        type_text(&mut app, "hi");
+        app.on_key(press(KeyCode::Enter));
+        assert_eq!(app.scroll, None, "sending a message jumps to the end");
     }
 
     #[test]
