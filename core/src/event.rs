@@ -1,0 +1,59 @@
+//! Messages that cross the channel between the agent task and a front end.
+
+use serde_json::Value;
+
+/// Identifies one tool call within a session, so a front end can match a
+/// [`AgentEvent::ToolEnd`] or an approval to the [`AgentEvent::ToolStart`] it belongs to.
+///
+/// For now this is the `tool_use` id the model gives the call.
+pub type ToolCallId = String;
+
+/// Something the agent reports to the front end.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AgentEvent {
+    /// A chunk of the assistant's reply text, in the order it streamed.
+    TextDelta(String),
+
+    /// The agent is about to run a tool.
+    ToolStart {
+        id: ToolCallId,
+        name: String,
+        input: Value,
+    },
+
+    /// A tool finished. `is_error` is true when the tool failed or the call was denied;
+    /// `output` then holds the message the model will see.
+    ToolEnd {
+        id: ToolCallId,
+        output: String,
+        is_error: bool,
+    },
+
+    /// The agent wants to run a tool that needs the user's permission, and waits until the
+    /// front end answers with [`UserCommand::Approve`] or [`UserCommand::Deny`].
+    ApprovalNeeded {
+        id: ToolCallId,
+        name: String,
+        /// A short, human-readable description of what the call will do.
+        summary: String,
+    },
+
+    /// The agent finished its turn and is waiting for the next user message.
+    TurnFinished,
+
+    /// Something went wrong that ended the turn early, such as a failed API request.
+    Error(String),
+}
+
+/// Something the front end asks the agent to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UserCommand {
+    /// The user sent a message.
+    Submit(String),
+    /// The user allowed the tool call with this id.
+    Approve(ToolCallId),
+    /// The user refused the tool call with this id.
+    Deny(ToolCallId),
+    /// Stop the agent task.
+    Shutdown,
+}

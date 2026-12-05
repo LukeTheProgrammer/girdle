@@ -1,0 +1,18 @@
+[package]
+name = "girdle-tui"
+description = "Terminal front end for Girdle."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "girdle"
+path = "src/main.rs"
+
+[dependencies]
+girdle-core.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true
