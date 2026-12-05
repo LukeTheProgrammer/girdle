@@ -21,6 +21,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Padding, Paragraph, Wrap};
 
 use crate::app::{App, AuthPrompt, ToolState};
+use crate::complete;
 use crate::history::HistoryCell;
 use crate::input::InputLayout;
 use crate::text::sanitize;
@@ -31,6 +32,9 @@ const APPROVAL_HEIGHT: u16 = 5;
 const AUTH_HEIGHT: u16 = 7;
 /// The most rows the model picker takes in fullscreen mode, borders included.
 const MAX_PICKER_HEIGHT: u16 = 20;
+
+/// The widest the command suggestions get.
+const SUGGESTIONS_WIDTH: u16 = 72;
 
 /// Width of the tool sidebar, border included.
 const SIDEBAR_WIDTH: u16 = 34;
@@ -65,6 +69,20 @@ pub fn draw(frame: &mut Frame, app: &App) {
     }
     draw_sidebar(frame, app, sidebar);
     draw_input(frame, app, &layout, input);
+    draw_suggestions(frame, app, input);
+}
+
+/// Draws the command suggestions just above the input box, over whatever is there.
+fn draw_suggestions(frame: &mut Frame, app: &App, input: Rect) {
+    let suggestions = app.suggestions();
+    if suggestions.is_empty() {
+        return;
+    }
+    let height = complete::height(&suggestions).min(input.y);
+    let width = input.width.min(SUGGESTIONS_WIDTH);
+    let area = Rect::new(input.x, input.y - height, width, height);
+    let selected = app.selected_suggestion().min(suggestions.len() - 1);
+    complete::render(frame, area, &suggestions, selected);
 }
 
 /// Draws the fullscreen layout:
@@ -120,6 +138,7 @@ pub fn draw_fullscreen(frame: &mut Frame, app: &App) {
     }
     draw_sidebar(frame, app, sidebar);
     draw_input(frame, app, &layout, input);
+    draw_suggestions(frame, app, input);
 }
 
 /// Every finished message, then the reply as it streams. Follows the end unless the user
@@ -483,6 +502,21 @@ mod tests {
             id: "1".into(),
             summary: "$ cargo test".into(),
         });
+        insta::assert_snapshot!(render_fullscreen(&app));
+    }
+
+    #[test]
+    fn suggestions_appear_above_the_input() {
+        let mut app = App::new("claude-opus-5-5");
+        app.on_paste("/lo");
+        insta::assert_snapshot!(render(&app));
+    }
+
+    #[test]
+    fn fullscreen_suggestions_for_arguments() {
+        let mut app = App::new("claude-opus-5-5");
+        app.log.push(HistoryCell::User("hello".into()));
+        app.on_paste("/auth g");
         insta::assert_snapshot!(render_fullscreen(&app));
     }
 

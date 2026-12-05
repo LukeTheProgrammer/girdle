@@ -44,6 +44,19 @@ clears the input, then quits. Before every write, edit and bash call it asks `Al
 press `y` to allow, `n` or Esc to deny. Read runs without asking inside the working
 directory, and asks for files outside it.
 
+Commands start with `/`. As soon as you type `/`, a list above the input box shows the
+matching commands with a short description; ↑/↓ choose, Tab or Enter completes, Esc hides
+it. After `/auth ` or `/logout ` it suggests provider names (and `status`), so `/auth gr`
+and Tab gives `/auth groq`. `/help` lists every command and key.
+
+| command                     | does                                                        |
+|-----------------------------|-------------------------------------------------------------|
+| `/model [model] [provider]` | choose a model; with a name, switch to it for this session  |
+| `/login`                    | log in to OpenRouter in your browser                        |
+| `/auth [provider \| status]` | paste an API key, or show where keys are stored             |
+| `/logout [provider]`        | delete a stored key, or all of them                         |
+| `/help`                     | list commands and keys                                      |
+
 Type `/model` to choose a model from a list (see [Choosing a model](#choosing-a-model)), or
 `/model <model> [provider]` to switch straight to one for the rest of the session (for example
 `/model claude-opus-5-5 anthropic`). When a request fails because a model or provider is

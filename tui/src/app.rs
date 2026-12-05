@@ -10,6 +10,7 @@ use girdle_core::transcript::TranscriptEntry;
 use girdle_core::usage::{self, Usage, UsageReport};
 use girdle_core::{AgentEvent, SecretString, ToolCallId};
 
+use crate::complete::{self, Suggestion};
 use crate::history::HistoryCell;
 use crate::input::Input;
 use crate::picker::{Outcome, Picker};
@@ -110,6 +111,10 @@ pub struct App {
     pub picker: Option<Picker>,
     /// Rate-limit reports from the agent, waiting to be recorded.
     usage_reports: Vec<UsageReport>,
+    /// The highlighted command suggestion.
+    suggestion: usize,
+    /// Esc hid the suggestions; typing shows them again.
+    suggestions_hidden: bool,
     /// What to say about the last rate limit, once its turn fails.
     limit_notice: Option<String>,
     /// True while the agent is working on a turn.
@@ -176,6 +181,8 @@ impl App {
             auth_prompt: None,
             picker: None,
             usage_reports: Vec::new(),
+            suggestion: 0,
+            suggestions_hidden: false,
             limit_notice: None,
             busy: false,
             history: Vec::new(),
@@ -382,6 +389,77 @@ impl App {
             };
         }
 
+        // Command suggestions take the arrow keys, Tab and Enter while they are shown.
+        let suggestions = self.suggestions();
+        if !suggestions.is_empty() {
+            let selected = self.suggestion.min(suggestions.len() - 1);
+            let plain = !key
+                .modifiers
+                .intersects(KeyModifiers::ALT | KeyModifiers::SHIFT);
+            let changes = suggestions[selected].text.trim_end() != self.input.text().trim_end();
+            match key.code {
+                KeyCode::Up => {
+                    self.suggestion = selected.saturating_sub(1);
+                    return None;
+                }
+                KeyCode::Down => {
+                    self.suggestion = (selected + 1).min(suggestions.len() - 1);
+                    return None;
+                }
+                KeyCode::Tab => {
+                    self.accept_suggestion(&suggestions[selected].text);
+                    return None;
+                }
+                KeyCode::Enter if plain && changes => {
+                    self.accept_suggestion(&suggestions[selected].text);
+                    return None;
+                }
+                KeyCode::Esc if !self.busy => {
+                    self.suggestions_hidden = true;
+                    return None;
+                }
+                _ => {}
+            }
+        }
+
+        let before = self.input.text().to_owned();
+        let action = self.on_input_key(key, ctrl);
+        if self.input.text() != before {
+            // New text: show suggestions again, from the top.
+            self.suggestion = 0;
+            self.suggestions_hidden = false;
+        }
+        action
+    }
+
+    /// The command suggestions for the current input, if they should be shown.
+    pub fn suggestions(&self) -> Vec<Suggestion> {
+        let blocked = self.suggestions_hidden
+            || self.busy
+            || self.approval.is_some()
+            || self.auth_prompt.is_some()
+            || self.picker.is_some();
+        if blocked {
+            Vec::new()
+        } else {
+            complete::suggestions(self.input.text())
+        }
+    }
+
+    /// The highlighted suggestion's index, within the shown list.
+    pub fn selected_suggestion(&self) -> usize {
+        self.suggestion
+    }
+
+    /// Replaces the input with a suggestion.
+    fn accept_suggestion(&mut self, text: &str) {
+        self.input.take();
+        self.input.insert_str(text);
+        self.suggestion = 0;
+    }
+
+    /// Keys for the input box and the conversation.
+    fn on_input_key(&mut self, key: KeyEvent, ctrl: bool) -> Option<Action> {
         match key.code {
             // Scroll the conversation (fullscreen mode). Terminals usually turn the mouse
             // wheel into Up and Down in fullscreen apps, so it scrolls too.
@@ -446,6 +524,8 @@ impl App {
 
     /// Handles text pasted into the terminal (bracketed paste), line breaks included.
     pub fn on_paste(&mut self, text: &str) {
+        self.suggestion = 0;
+        self.suggestions_hidden = false;
         if let Some(AuthPrompt::PasteKey { input, .. }) = &mut self.auth_prompt {
             let single_line: String = text.chars().filter(|c| *c != '\r' && *c != '\n').collect();
             input.insert_str(&single_line);
@@ -606,6 +686,10 @@ impl App {
                     Some(None)
                 }
             },
+            "/help" => {
+                self.notice(complete::help_text());
+                Some(None)
+            }
             "/model" => match (parts.next(), parts.next(), parts.next()) {
                 (Some(model), provider, None) => Some(Some(Action::SetModel {
                     model: model.to_owned(),
@@ -936,6 +1020,46 @@ mod tests {
         assert!(matches!(cells.last(), Some(HistoryCell::Notice(s))
             if s.contains("groq (llama): rate-limited, try again in 10m")));
         assert_eq!(app.take_usage_reports().len(), 1);
+    }
+
+    #[test]
+    fn tab_and_enter_complete_commands_and_arguments() {
+        let mut app = App::new("m");
+        type_text(&mut app, "/mod");
+        assert_eq!(app.on_key(press(KeyCode::Tab)), None);
+        assert_eq!(app.input.text(), "/model ");
+
+        app.input.take();
+        type_text(&mut app, "/auth g");
+        // ↓ moves to the second match (gemini after groq); Enter accepts instead of sending.
+        assert_eq!(app.suggestions().len(), 2);
+        app.on_key(press(KeyCode::Down));
+        assert_eq!(app.on_key(press(KeyCode::Enter)), None);
+        assert_eq!(app.input.text(), "/auth gemini");
+        assert!(app.suggestions().is_empty());
+    }
+
+    #[test]
+    fn a_complete_command_sends_and_esc_hides_suggestions() {
+        let mut app = App::new("m");
+        type_text(&mut app, "/lo");
+        assert_eq!(app.suggestions().len(), 2);
+        app.on_key(press(KeyCode::Esc));
+        assert!(app.suggestions().is_empty());
+        type_text(&mut app, "g");
+        assert_eq!(app.suggestions().len(), 2, "typing shows them again");
+        type_text(&mut app, "in");
+        // "/login" is complete, so Enter runs it.
+        assert_eq!(app.on_key(press(KeyCode::Enter)), Some(Action::StartLogin));
+    }
+
+    #[test]
+    fn slash_help_lists_commands() {
+        let mut app = App::new("m");
+        type_text(&mut app, "/help");
+        assert_eq!(app.on_key(press(KeyCode::Enter)), None);
+        assert!(matches!(app.take_history().as_slice(),
+            [HistoryCell::Notice(text)] if text.contains("/model") && text.contains("/logout")));
     }
 
     #[test]

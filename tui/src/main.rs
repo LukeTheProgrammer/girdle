@@ -11,6 +11,7 @@
 mod app;
 mod auth;
 mod cli;
+mod complete;
 mod history;
 mod input;
 mod model;

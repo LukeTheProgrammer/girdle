@@ -1,0 +1,21 @@
+---
+source: tui/src/ui.rs
+assertion_line: 520
+expression: render_fullscreen(&app)
+---
+"› hello                                       │ Tools                           "
+"                                              │                                 "
+"                                              │                                 "
+"                                              │                                 "
+"                                              │                                 "
+"                                              │                                 "
+"                                              │                                 "
+"                                              │                                 "
+"                                              │                                 "
+"╭──────────────────────────────────────────────────────────────────────╮        "
+"│› groq    paste a key for groq                                        │        "
+"│  gemini  paste a key for gemini                                      │        "
+"╰ Tab or Enter completes · ↑↓ choose · Esc hides ──────────────────────╯        "
+"╭ girdle · claude-opus-5-5 ────────────────────────────────────────────────────╮"
+"│ › /auth g                                                                    │"
+"╰──────────────────────────────────────────── Enter sends · Alt+Enter new line ╯"
