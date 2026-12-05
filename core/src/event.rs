@@ -2,6 +2,8 @@
 
 use serde_json::Value;
 
+use crate::provider::Provider;
+
 /// Identifies one tool call within a session, so a front end can match a
 /// [`AgentEvent::ToolEnd`] or an approval to the [`AgentEvent::ToolStart`] it belongs to.
 ///
@@ -59,7 +61,7 @@ pub enum AgentEvent {
 }
 
 /// Something the front end asks the agent to do.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum UserCommand {
     /// The user sent a message.
     Submit(String),
@@ -69,6 +71,14 @@ pub enum UserCommand {
     Deny(ToolCallId),
     /// Stop the current turn: drop the reply being streamed, or stop the running tool.
     Cancel,
+    /// Installs or replaces the active model provider (and optionally model / max_tokens).
+    SetProvider {
+        provider: Box<Provider>,
+        model: Option<String>,
+        max_tokens: Option<u32>,
+    },
+    /// Clears the active model provider (used by `/logout`).
+    ClearProvider,
     /// Stop the agent task.
     Shutdown,
 }

@@ -13,6 +13,7 @@ pub use types::{
     MessagesRequest, OutputConfig, Role, StopReason, ToolDefinition, Usage,
 };
 
+use crate::secret::SecretString;
 use crate::sse::SseDecoder;
 use std::collections::VecDeque;
 use stream::ApiErrorBody;
@@ -40,20 +41,24 @@ pub enum ClientError {
 }
 
 /// Talks to the Messages API.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct Client {
     http: reqwest::Client,
-    api_key: String,
+    api_key: SecretString,
     base_url: String,
 }
 
 impl Client {
-    pub fn new(api_key: impl Into<String>, base_url: impl Into<String>) -> Self {
+    pub fn new(api_key: impl Into<SecretString>, base_url: impl Into<String>) -> Self {
         Client {
             http: reqwest::Client::new(),
             api_key: api_key.into(),
             base_url: base_url.into().trim_end_matches('/').to_owned(),
         }
+    }
+
+    pub fn secret(&self) -> &SecretString {
+        &self.api_key
     }
 
     /// Builds a client from `ANTHROPIC_API_KEY` and, if set, `ANTHROPIC_BASE_URL`.
@@ -75,7 +80,7 @@ impl Client {
         let response = self
             .http
             .post(format!("{}/v1/messages", self.base_url))
-            .header("x-api-key", &self.api_key)
+            .header("x-api-key", self.api_key.expose())
             .header("anthropic-version", API_VERSION)
             .header("anthropic-beta", BETAS)
             .json(request)

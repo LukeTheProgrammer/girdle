@@ -2,6 +2,7 @@
 
 pub const USAGE: &str = "\
 Usage: girdle [options]
+       girdle auth <login | set [<provider>] [--stdin] | status | delete [<provider>]>
 
 Options:
   -c, --continue        Continue the latest session started in this directory
@@ -10,9 +11,16 @@ Options:
       --no-save         Do not save this session
   -h, --help            Show this help
 
-Environment (also read from a .env file in this directory or a parent):
+Auth subcommands:
+  auth login            Log in to OpenRouter in your browser (OAuth PKCE)
+  auth set [provider]   Prompt (masked) for an API key and store it securely
+  auth status           Show configured providers and where keys are stored
+  auth delete [prov]    Delete stored credentials (for one provider, or all)
+
+Environment (overrides stored credentials):
   OPENROUTER_API_KEY    Use OpenRouter (the default when set)
   ANTHROPIC_API_KEY     Use the Anthropic API (when no OpenRouter key is set)
+  OPENAI_API_KEY        Use OpenAI (when GIRDLE_PROVIDER=openai)
   GIRDLE_PROVIDER       openrouter, anthropic, openai or openai-compatible
   GIRDLE_BASE_URL       API base URL, e.g. http://localhost:11434/v1 for Ollama
   GIRDLE_API_KEY        API key, overriding the provider's own variable
@@ -20,13 +28,27 @@ Environment (also read from a .env file in this directory or a parent):
   GIRDLE_MAX_TOKENS     Longest reply, in tokens
   GIRDLE_EFFORT         low, medium, high, xhigh or max (default high)
   GIRDLE_COMPACT_AT     Input tokens at which older context is summarized (default 150000)
-  GIRDLE_HOME           Where sessions are saved (default ~/.local/share/girdle)";
+  GIRDLE_HOME           Where sessions and fallback credentials live (default ~/.local/share/girdle)";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     Run { resume: Resume, save: bool },
+    Auth(AuthCommand),
     ListSessions,
     Help,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthCommand {
+    Login,
+    Set {
+        provider: Option<String>,
+        stdin: bool,
+    },
+    Status,
+    Delete {
+        provider: Option<String>,
+    },
 }
 
 /// Which conversation to start with.
@@ -41,10 +63,14 @@ pub enum Resume {
 
 /// Parses the arguments after the program name.
 pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> {
+    let mut args = args.into_iter().peekable();
+    if args.peek().is_some_and(|arg| arg == "auth") {
+        let _ = args.next();
+        return parse_auth(args);
+    }
+
     let mut resume = Resume::New;
     let mut save = true;
-    let mut args = args.into_iter();
-
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-h" | "--help" => return Ok(Command::Help),
@@ -61,6 +87,52 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
         }
     }
     Ok(Command::Run { resume, save })
+}
+
+fn parse_auth(mut args: impl Iterator<Item = String>) -> Result<Command, String> {
+    let Some(sub) = args.next() else {
+        return Ok(Command::Auth(AuthCommand::Status));
+    };
+    match sub.as_str() {
+        "-h" | "--help" => Ok(Command::Help),
+        "login" => {
+            if let Some(extra) = args.next() {
+                return Err(format!("unexpected argument for `auth login`: {extra}"));
+            }
+            Ok(Command::Auth(AuthCommand::Login))
+        }
+        "status" => {
+            if let Some(extra) = args.next() {
+                return Err(format!("unexpected argument for `auth status`: {extra}"));
+            }
+            Ok(Command::Auth(AuthCommand::Status))
+        }
+        "set" => {
+            let mut provider = None;
+            let mut stdin = false;
+            for arg in args {
+                match arg.as_str() {
+                    "--stdin" => stdin = true,
+                    other if other.starts_with('-') => {
+                        return Err(format!("unknown option for `auth set`: {other}"));
+                    }
+                    other if provider.is_none() => provider = Some(other.to_owned()),
+                    other => return Err(format!("unexpected argument for `auth set`: {other}")),
+                }
+            }
+            Ok(Command::Auth(AuthCommand::Set { provider, stdin }))
+        }
+        "delete" | "logout" => {
+            let provider = args.next();
+            if let Some(extra) = args.next() {
+                return Err(format!("unexpected argument for `auth delete`: {extra}"));
+            }
+            Ok(Command::Auth(AuthCommand::Delete { provider }))
+        }
+        other => Err(format!(
+            "unknown auth subcommand `{other}`: use login, set, status or delete"
+        )),
+    }
 }
 
 #[cfg(test)]
@@ -105,5 +177,31 @@ mod tests {
     fn rejects_bad_arguments() {
         assert!(parse_args(&["--resume"]).is_err());
         assert!(parse_args(&["--bogus"]).is_err());
+        assert!(parse_args(&["auth", "bogus"]).is_err());
+    }
+
+    #[test]
+    fn parses_auth_subcommands() {
+        assert_eq!(
+            parse_args(&["auth"]),
+            Ok(Command::Auth(AuthCommand::Status))
+        );
+        assert_eq!(
+            parse_args(&["auth", "login"]),
+            Ok(Command::Auth(AuthCommand::Login))
+        );
+        assert_eq!(
+            parse_args(&["auth", "set", "openrouter", "--stdin"]),
+            Ok(Command::Auth(AuthCommand::Set {
+                provider: Some("openrouter".into()),
+                stdin: true,
+            }))
+        );
+        assert_eq!(
+            parse_args(&["auth", "delete", "anthropic"]),
+            Ok(Command::Auth(AuthCommand::Delete {
+                provider: Some("anthropic".into()),
+            }))
+        );
     }
 }

@@ -1,9 +1,11 @@
+use std::path::PathBuf;
+
 use async_trait::async_trait;
 use schemars::{JsonSchema, Schema};
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::{str_field, truncate};
+use super::{check_sensitive_path, is_outside_workspace, str_field, truncate};
 use crate::tool::{Tool, ToolError, ToolOutput, schema_for};
 
 /// The most lines returned when no `limit` is given.
@@ -12,7 +14,26 @@ const DEFAULT_LIMIT: usize = 2000;
 const MAX_BYTES: usize = 50_000;
 
 /// Reads a text file.
-pub struct Read;
+#[derive(Debug, Clone)]
+pub struct Read {
+    workspace_root: Option<PathBuf>,
+}
+
+impl Read {
+    /// Uses the current working directory as the workspace boundary for approval checks.
+    pub fn from_cwd() -> Self {
+        Read {
+            workspace_root: std::env::current_dir().ok(),
+        }
+    }
+
+    /// Uses an explicit directory as the workspace boundary.
+    pub fn with_root(workspace_root: impl Into<PathBuf>) -> Self {
+        Read {
+            workspace_root: Some(workspace_root.into()),
+        }
+    }
+}
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -40,12 +61,23 @@ impl Tool for Read {
         schema_for::<ReadInput>()
     }
 
+    fn needs_approval_for(&self, input: &Value) -> bool {
+        let Some(path) = input.get("path").and_then(|v| v.as_str()) else {
+            return false;
+        };
+        match &self.workspace_root {
+            Some(root) => is_outside_workspace(path, root),
+            None => true,
+        }
+    }
+
     fn summarize(&self, input: &Value) -> String {
         format!("read {}", str_field(input, "path"))
     }
 
     async fn run(&self, input: Value) -> Result<ToolOutput, ToolError> {
         let input: ReadInput = serde_json::from_value(input)?;
+        check_sensitive_path(&input.path, self.workspace_root.as_deref())?;
         let text = tokio::fs::read_to_string(&input.path)
             .await
             .map_err(|err| ToolError::Failed(format!("cannot read {}: {err}", input.path)))?;
@@ -82,14 +114,17 @@ mod tests {
     #[tokio::test]
     async fn reads_a_whole_file() {
         let file = file_with(3);
-        let output = Read.run(json!({ "path": file.path() })).await.unwrap();
+        let output = Read::from_cwd()
+            .run(json!({ "path": file.path() }))
+            .await
+            .unwrap();
         assert_eq!(output, "line 1\nline 2\nline 3");
     }
 
     #[tokio::test]
     async fn reads_a_range_and_says_there_is_more() {
         let file = file_with(10);
-        let output = Read
+        let output = Read::from_cwd()
             .run(json!({ "path": file.path(), "offset": 3, "limit": 2 }))
             .await
             .unwrap();
@@ -101,10 +136,25 @@ mod tests {
 
     #[tokio::test]
     async fn missing_file_is_an_error() {
-        let err = Read
+        let err = Read::from_cwd()
             .run(json!({ "path": "/definitely/not/here" }))
             .await
             .unwrap_err();
         assert!(matches!(err, ToolError::Failed(_)));
+    }
+
+    #[test]
+    fn outside_workspace_requires_approval() {
+        let workspace = tempfile::tempdir().unwrap();
+        let inside = workspace.path().join("src/main.rs");
+        std::fs::create_dir_all(inside.parent().unwrap()).unwrap();
+        std::fs::write(&inside, "fn main() {}").unwrap();
+
+        let outside = tempfile::NamedTempFile::new().unwrap();
+        let read = Read::with_root(workspace.path());
+
+        assert!(!read.needs_approval_for(&json!({ "path": inside })));
+        assert!(read.needs_approval_for(&json!({ "path": outside.path() })));
+        assert!(read.needs_approval_for(&json!({ "path": "../escape.txt" })));
     }
 }

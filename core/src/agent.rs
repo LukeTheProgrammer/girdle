@@ -14,8 +14,10 @@ use crate::anthropic::{
 };
 use crate::event::{AgentEvent, ToolCallId, UserCommand};
 use crate::provider::Provider;
+use crate::secret::{SecretString, redact_secrets};
 use crate::session::Session;
 use crate::tool::Tool;
+use crate::tools::SCRUBBED_ENV_VARS;
 
 /// How many messages each channel buffers before the sender waits.
 const CHANNEL_CAPACITY: usize = 64;
@@ -38,22 +40,31 @@ impl AgentConfig {
     ///
     /// Fails when `GIRDLE_MODEL` is not set and the provider has no default model.
     pub fn from_env(provider: &Provider) -> Result<Self, String> {
+        Self::from_optional_provider(Some(provider))
+    }
+
+    /// The defaults for an optional `provider`, overridden by `GIRDLE_MODEL`,
+    /// `GIRDLE_EFFORT`, `GIRDLE_MAX_TOKENS` and `GIRDLE_COMPACT_AT` when set.
+    pub fn from_optional_provider(provider: Option<&Provider>) -> Result<Self, String> {
         let var = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
         let mut config = AgentConfig {
-            max_tokens: provider.default_max_tokens(),
+            max_tokens: provider.map_or(32_000, Provider::default_max_tokens),
             ..AgentConfig::default()
         };
         config.model = match var("GIRDLE_MODEL") {
             Some(model) => model,
-            None => provider
-                .default_model()
-                .ok_or_else(|| {
-                    format!(
-                        "set GIRDLE_MODEL to choose a model for the {} provider",
-                        provider.label()
-                    )
-                })?
-                .to_owned(),
+            None => match provider {
+                Some(provider) => provider
+                    .default_model()
+                    .ok_or_else(|| {
+                        format!(
+                            "set GIRDLE_MODEL to choose a model for the {} provider",
+                            provider.label()
+                        )
+                    })?
+                    .to_owned(),
+                None => crate::provider::OPENROUTER_DEFAULT_MODEL.to_owned(),
+            },
         };
         if let Some(effort) = var("GIRDLE_EFFORT") {
             config.effort = effort;
@@ -116,15 +127,28 @@ pub struct Conversation {
 ///
 /// Must be called from inside a tokio runtime.
 pub fn spawn_agent(
-    client: impl Into<Provider>,
+    client: impl Into<Option<Provider>>,
     config: AgentConfig,
     tools: Vec<Box<dyn Tool>>,
     conversation: Conversation,
 ) -> AgentHandle {
     let (command_tx, command_rx) = mpsc::channel(CHANNEL_CAPACITY);
     let (event_tx, event_rx) = mpsc::channel(CHANNEL_CAPACITY);
+    let client = client.into();
+    let mut known_secrets = Vec::new();
+    if let Some(secret) = client.as_ref().and_then(Provider::secret) {
+        push_unique_secret(&mut known_secrets, secret);
+    }
+    for var in SCRUBBED_ENV_VARS {
+        if let Ok(val) = std::env::var(var)
+            && !val.trim().is_empty()
+        {
+            push_unique_secret(&mut known_secrets, &SecretString::new(val));
+        }
+    }
     let agent = Agent {
-        client: client.into(),
+        client,
+        known_secrets,
         config,
         tool_definitions: tools
             .iter()
@@ -142,6 +166,12 @@ pub fn spawn_agent(
         commands: command_tx,
         events: event_rx,
         task,
+    }
+}
+
+fn push_unique_secret(secrets: &mut Vec<SecretString>, secret: &SecretString) {
+    if !secret.is_empty() && !secrets.contains(secret) {
+        secrets.push(secret.clone());
     }
 }
 
@@ -164,7 +194,8 @@ impl From<ClientError> for TurnError {
 }
 
 struct Agent {
-    client: Provider,
+    client: Option<Provider>,
+    known_secrets: Vec<SecretString>,
     config: AgentConfig,
     tools: Vec<Box<dyn Tool>>,
     /// The tools as sent to the model, built once.
@@ -183,18 +214,52 @@ impl Agent {
         while let Some(command) = self.commands.recv().await {
             match command {
                 UserCommand::Submit(text) => {
+                    if self.client.is_none() {
+                        if self
+                            .events
+                            .send(AgentEvent::Error(
+                                "No API key configured. Run /login or /auth first.".into(),
+                            ))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                        continue;
+                    }
                     if self.record(Message::user_text(text)).await.is_err() {
                         return;
                     }
                     let end = match self.run_turn().await {
                         Ok(()) => AgentEvent::TurnFinished,
                         Err(TurnError::Cancelled) => AgentEvent::TurnCancelled,
-                        Err(TurnError::Failed(message)) => AgentEvent::Error(message),
+                        Err(TurnError::Failed(message)) => {
+                            AgentEvent::Error(redact_secrets(&message, &self.known_secrets))
+                        }
                         Err(TurnError::Shutdown | TurnError::Disconnected) => return,
                     };
                     if self.events.send(end).await.is_err() {
                         return;
                     }
+                }
+                UserCommand::SetProvider {
+                    provider,
+                    model,
+                    max_tokens,
+                } => {
+                    if let Some(secret) = provider.secret() {
+                        push_unique_secret(&mut self.known_secrets, secret);
+                    }
+                    if let Some(model) = model {
+                        self.config.model = model;
+                    }
+                    if let Some(max_tokens) = max_tokens {
+                        self.config.max_tokens = max_tokens;
+                    }
+                    self.client = Some(*provider);
+                }
+                UserCommand::ClearProvider => {
+                    self.client = None;
                 }
                 // Nothing is running or waiting for approval between turns.
                 UserCommand::Approve(_) | UserCommand::Deny(_) | UserCommand::Cancel => {}
@@ -206,9 +271,12 @@ impl Agent {
     /// Calls the model and runs its tools until it ends its turn.
     async fn run_turn(&mut self) -> Result<(), TurnError> {
         loop {
+            let client = self.client.as_ref().ok_or_else(|| {
+                TurnError::Failed("No API key configured. Run /login or /auth first.".to_owned())
+            })?;
             // A cancelled reply is dropped: the partial message never enters the history.
             let request = build_request(&self.config, &self.history, &self.tool_definitions);
-            let reply = stream_reply(&self.client, &self.events, &request);
+            let reply = stream_reply(client, &self.events, &request);
             let message = until_cancelled(&mut self.commands, reply).await??;
             self.record(Message {
                 role: Role::Assistant,
@@ -272,7 +340,9 @@ impl Agent {
                 ("Not run: the user cancelled the turn.".to_owned(), true)
             } else {
                 match self.run_tool(message, id, name, input).await {
-                    Ok(result) => result,
+                    Ok((output, is_error)) => {
+                        (redact_secrets(&output, &self.known_secrets), is_error)
+                    }
                     Err(TurnError::Cancelled) => {
                         cancelled = true;
                         ("Cancelled by the user.".to_owned(), true)
@@ -336,7 +406,7 @@ impl Agent {
             return Ok((format!("There is no tool named {name}."), true));
         };
 
-        if self.tools[index].needs_approval() {
+        if self.tools[index].needs_approval_for(input) {
             self.emit(AgentEvent::ApprovalNeeded {
                 id: id.clone(),
                 name: name.to_owned(),
@@ -683,7 +753,7 @@ mod tests {
             ..AgentConfig::default()
         };
         spawn_agent(
-            Client::new("test-key", url),
+            Provider::from(Client::new("test-key", url)),
             config,
             vec![Box::new(Shout), Box::new(Nap)],
             Conversation::default(),
@@ -947,7 +1017,7 @@ mod tests {
             ..AgentConfig::default()
         };
         spawn_agent(
-            Client::new("test-key", url),
+            Provider::from(Client::new("test-key", url)),
             config,
             vec![Box::new(Shout)],
             conversation,
@@ -1034,7 +1104,7 @@ mod tests {
             ..AgentConfig::default()
         };
         let mut agent = spawn_agent(
-            crate::openai::Client::new(url, Some("test-key".into())),
+            Provider::from(crate::openai::Client::new(url, Some("test-key".into()))),
             config,
             vec![Box::new(Shout)],
             Conversation::default(),
@@ -1134,5 +1204,109 @@ mod tests {
 
         let (_, saved) = Session::open(&path).unwrap();
         assert_eq!(saved.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_agent_rejects_until_provider_is_set_then_clears() {
+        let (url, _server) = fake_api(vec![text_reply("Hello")]).await;
+        let config = AgentConfig {
+            system_prompt: "test".into(),
+            ..AgentConfig::default()
+        };
+        let mut agent = spawn_agent(None, config, vec![Box::new(Shout)], Conversation::default());
+
+        agent
+            .commands
+            .send(UserCommand::Submit("hi".into()))
+            .await
+            .unwrap();
+        let turn = collect_turn(&mut agent, true).await;
+        assert!(matches!(&turn[0], AgentEvent::Error(msg) if msg.contains("/login")));
+
+        agent
+            .commands
+            .send(UserCommand::SetProvider {
+                provider: Box::new(Provider::from(Client::new("test-key", url))),
+                model: Some("claude-opus-5-5".into()),
+                max_tokens: None,
+            })
+            .await
+            .unwrap();
+        agent
+            .commands
+            .send(UserCommand::Submit("hi".into()))
+            .await
+            .unwrap();
+        let turn = collect_turn(&mut agent, true).await;
+        assert_eq!(
+            turn,
+            vec![
+                AgentEvent::TextDelta("Hello".into()),
+                AgentEvent::TurnFinished
+            ]
+        );
+
+        agent
+            .commands
+            .send(UserCommand::ClearProvider)
+            .await
+            .unwrap();
+        agent
+            .commands
+            .send(UserCommand::Submit("again".into()))
+            .await
+            .unwrap();
+        let turn = collect_turn(&mut agent, true).await;
+        assert!(matches!(&turn[0], AgentEvent::Error(_)));
+    }
+
+    #[tokio::test]
+    async fn tool_output_redacts_active_secret() {
+        let (url, server) = fake_api(vec![shout_call("token test-key"), text_reply("OK")]).await;
+        let mut agent = start(url);
+        agent
+            .commands
+            .send(UserCommand::Submit("go".into()))
+            .await
+            .unwrap();
+
+        let turn = collect_turn(&mut agent, true).await;
+        assert!(turn.contains(&AgentEvent::ToolEnd {
+            id: "toolu_1".into(),
+            output: "TOKEN TEST-KEY".into(),
+            is_error: false,
+        }));
+
+        // Now test with an uppercase secret matching the tool's output.
+        let (url2, server2) =
+            fake_api(vec![shout_call("leak sk-secret-123"), text_reply("OK")]).await;
+        let config = AgentConfig {
+            system_prompt: "test".into(),
+            ..AgentConfig::default()
+        };
+        let mut agent2 = spawn_agent(
+            Provider::from(Client::new("SK-SECRET-123", url2)),
+            config,
+            vec![Box::new(Shout)],
+            Conversation::default(),
+        );
+        agent2
+            .commands
+            .send(UserCommand::Submit("go".into()))
+            .await
+            .unwrap();
+        let turn2 = collect_turn(&mut agent2, true).await;
+        assert!(turn2.contains(&AgentEvent::ToolEnd {
+            id: "toolu_1".into(),
+            output: "LEAK [REDACTED]".into(),
+            is_error: false,
+        }));
+
+        let _ = server.await.unwrap();
+        let bodies2 = server2.await.unwrap();
+        assert_eq!(
+            bodies2[1]["messages"][2]["content"][0]["content"],
+            "LEAK [REDACTED]"
+        );
     }
 }

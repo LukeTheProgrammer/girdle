@@ -24,15 +24,16 @@ use crate::anthropic::{
     ClientError, ContentBlock, Delta, MessageDeltaBody, MessagesRequest, Role, StopReason,
     StreamEvent, Usage,
 };
+use crate::secret::SecretString;
 use crate::sse::SseDecoder;
 
 /// Talks to an OpenAI-compatible chat-completions API.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct Client {
     http: reqwest::Client,
     base_url: String,
     /// Sent as a bearer token. Local servers such as Ollama need none.
-    api_key: Option<String>,
+    api_key: Option<SecretString>,
     /// Extra headers sent with every request.
     headers: Vec<(String, String)>,
 }
@@ -40,7 +41,7 @@ pub struct Client {
 impl Client {
     /// A client for the API at `base_url`, which includes the version path, such as
     /// `https://openrouter.ai/api/v1`.
-    pub fn new(base_url: impl Into<String>, api_key: Option<String>) -> Self {
+    pub fn new(base_url: impl Into<String>, api_key: Option<SecretString>) -> Self {
         Client {
             http: reqwest::Client::new(),
             base_url: base_url.into().trim_end_matches('/').to_owned(),
@@ -59,6 +60,10 @@ impl Client {
         &self.base_url
     }
 
+    pub fn secret(&self) -> Option<&SecretString> {
+        self.api_key.as_ref()
+    }
+
     /// Sends a streaming request. Returns once the response headers arrive.
     pub async fn stream(&self, request: &MessagesRequest<'_>) -> Result<ChatStream, ClientError> {
         let mut http = self
@@ -66,7 +71,7 @@ impl Client {
             .post(format!("{}/chat/completions", self.base_url))
             .json(&chat_request(request));
         if let Some(key) = &self.api_key {
-            http = http.bearer_auth(key);
+            http = http.bearer_auth(key.expose());
         }
         for (name, value) in &self.headers {
             http = http.header(name, value);

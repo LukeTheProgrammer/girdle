@@ -5,6 +5,7 @@
 //! finished message is printed above it into the terminal's normal scrollback.
 
 mod app;
+mod auth;
 mod cli;
 mod history;
 mod input;
@@ -21,13 +22,15 @@ use crossterm::execute;
 use girdle_core::session::{Session, SessionStore};
 use girdle_core::transcript::transcript;
 use girdle_core::{
-    AgentConfig, AgentHandle, Conversation, Provider, UserCommand, spawn_agent, tools,
+    AgentConfig, AgentHandle, Conversation, CredentialStore, Provider, ProviderError, UserCommand,
+    spawn_agent, tools,
 };
 use ratatui::widgets::{Paragraph, Widget, Wrap};
 use ratatui::{DefaultTerminal, TerminalOptions, Viewport};
 use tokio::sync::mpsc;
 
 use app::{Action, App};
+use auth::{AuthController, LoginResult};
 use cli::{Command, Resume};
 
 /// Rows the inline viewport takes at the bottom of the terminal.
@@ -48,6 +51,7 @@ async fn main() -> ExitCode {
             Ok(())
         }
         Command::ListSessions => list_sessions(),
+        Command::Auth(command) => auth::run_command(command).await,
         Command::Run { resume, save } => run_app(resume, save).await,
     };
     match result {
@@ -61,10 +65,15 @@ async fn main() -> ExitCode {
 
 /// Sets everything up, runs the TUI, and says how to resume afterwards.
 async fn run_app(resume: Resume, save: bool) -> Result<(), String> {
-    // Check the setup before taking over the terminal, so errors print normally.
-    load_dotenv()?;
-    let provider = Provider::from_env().map_err(|err| err.to_string())?;
-    let config = AgentConfig::from_env(&provider)?;
+    // Check the setup before taking over the terminal, so errors print normally. With no
+    // key at all the TUI still starts, so the user can run /login or /auth.
+    let store = CredentialStore::from_env();
+    let resolved = match Provider::from_store(&store) {
+        Ok(resolved) => Some(resolved),
+        Err(ProviderError::NoKey) => None,
+        Err(err) => return Err(err.to_string()),
+    };
+    let config = AgentConfig::from_optional_provider(resolved.as_ref().map(|r| &r.provider))?;
     let (conversation, resumed) = open_conversation(&resume, save, &config.model)?;
     let session_path = conversation.session.as_ref().map(|s| s.path().to_owned());
 
@@ -74,11 +83,24 @@ async fn run_app(resume: Resume, save: bool) -> Result<(), String> {
         app.show_transcript(transcript(&conversation.history, &tools));
         app.notice(format!("Resumed session {id}."));
     }
-    let agent = spawn_agent(provider, config, tools, conversation);
+    if resolved.is_none() {
+        app.authenticated = false;
+        app.notice(
+            "No API key found. Type /login to log in to OpenRouter in your browser, or /auth \
+             to paste a key.",
+        );
+    }
+    let (auth, login_results) = AuthController::new(store, resolved.as_ref());
+    let agent = spawn_agent(
+        resolved.map(|resolved| resolved.provider),
+        config,
+        tools,
+        conversation,
+    );
 
     let (guard, mut terminal) =
         TerminalGuard::new().map_err(|err| format!("cannot set up the terminal: {err}"))?;
-    let result = run(&mut terminal, app, agent).await;
+    let result = run(&mut terminal, app, agent, auth, login_results).await;
     // Clear the viewport so the shell prompt comes back below the conversation.
     let _ = terminal.clear();
     drop(guard);
@@ -88,16 +110,6 @@ async fn run_app(resume: Resume, save: bool) -> Result<(), String> {
         println!("Session saved. Continue it with: girdle --resume {id}");
     }
     result.map_err(|err| err.to_string())
-}
-
-/// Loads settings from a `.env` file in the current directory or a parent, if there is one.
-/// Variables already set in the environment win over the file.
-fn load_dotenv() -> Result<(), String> {
-    match dotenvy::dotenv() {
-        Ok(_) => Ok(()),
-        Err(err) if err.not_found() => Ok(()),
-        Err(err) => Err(format!("cannot read .env: {err}")),
-    }
 }
 
 /// Finds the conversation to start with. Returns it, and the id of the session it
@@ -177,11 +189,13 @@ fn list_sessions() -> Result<(), String> {
     Ok(())
 }
 
-/// The event loop: redraw, then wait for either a key press or an agent event.
+/// The event loop: redraw, then wait for a key press, an agent event or a login result.
 async fn run(
     terminal: &mut DefaultTerminal,
     mut app: App,
     mut agent: AgentHandle,
+    mut auth: AuthController,
+    mut login_results: mpsc::Receiver<LoginResult>,
 ) -> std::io::Result<()> {
     let mut keys = spawn_key_reader();
 
@@ -198,17 +212,24 @@ async fn run(
                     return Err(std::io::Error::other("the agent stopped unexpectedly"));
                 }
             },
+            Some(result) = login_results.recv() => {
+                let commands = auth.finish_login(result, &mut app);
+                if send_all(&agent, commands).await.is_err() {
+                    break; // the agent task has stopped
+                }
+            }
             key = keys.recv() => match key {
                 Some(Ok(Event::Key(key))) => {
                     let Some(action) = app.on_key(key) else { continue };
-                    let command = match action {
+                    let commands = match action {
                         Action::Quit => break,
-                        Action::Submit(text) => UserCommand::Submit(text),
-                        Action::Approve(id) => UserCommand::Approve(id),
-                        Action::Deny(id) => UserCommand::Deny(id),
-                        Action::Cancel => UserCommand::Cancel,
+                        Action::Submit(text) => vec![UserCommand::Submit(text)],
+                        Action::Approve(id) => vec![UserCommand::Approve(id)],
+                        Action::Deny(id) => vec![UserCommand::Deny(id)],
+                        Action::Cancel => vec![UserCommand::Cancel],
+                        auth_action => auth.handle(auth_action, &mut app).await,
                     };
-                    if agent.commands.send(command).await.is_err() {
+                    if send_all(&agent, commands).await.is_err() {
                         break; // the agent task has stopped
                     }
                 }
@@ -225,6 +246,14 @@ async fn run(
     // Ignore the errors: the agent may already have stopped, which is what we want.
     let _ = agent.commands.send(UserCommand::Shutdown).await;
     let _ = agent.task.await;
+    Ok(())
+}
+
+/// Sends commands to the agent in order. Fails if the agent task has stopped.
+async fn send_all(agent: &AgentHandle, commands: Vec<UserCommand>) -> Result<(), ()> {
+    for command in commands {
+        agent.commands.send(command).await.map_err(|_| ())?;
+    }
     Ok(())
 }
 

@@ -5,7 +5,7 @@
 //! key in the environment, for example:
 //!
 //! ```sh
-//! set -a; . ./.env; set +a
+//! export OPENROUTER_API_KEY=...
 //! cargo test -p girdle-core --test live_provider -- --ignored --nocapture
 //! ```
 //!

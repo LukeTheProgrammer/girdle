@@ -1,0 +1,644 @@
+//! Credential storage using the OS keyring with a locked-down file fallback.
+//!
+//! Resolution precedence when starting or reloading a provider:
+//! 1. Environment variables (`GIRDLE_API_KEY`, `OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY`,
+//!    `OPENAI_API_KEY`).
+//! 2. The OS keyring (`service = "girdle"`, `username = <provider>`).
+//! 3. A private fallback file (`$GIRDLE_HOME/credentials.json` or
+//!    `~/.local/share/girdle/credentials.json`), created `0600` inside a `0700` directory.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::fs::{File, OpenOptions};
+use std::io::{Read as _, Write as _};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::secret::SecretString;
+
+const KEYRING_SERVICE: &str = "girdle";
+
+/// Known provider names stored in the credential store, in default auto-detection order.
+pub const PROVIDERS: &[&str] = &["openrouter", "anthropic", "openai", "openai-compatible"];
+
+/// Normalizes user-provided provider names to the canonical key used by the store.
+pub fn normalize_provider(name: &str) -> Result<String, StoreError> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "openrouter" => Ok("openrouter".to_owned()),
+        "anthropic" => Ok("anthropic".to_owned()),
+        "openai" => Ok("openai".to_owned()),
+        "openai-compatible" | "openai_compatible" | "compatible" => {
+            Ok("openai-compatible".to_owned())
+        }
+        other => Err(StoreError::UnknownProvider(other.to_owned())),
+    }
+}
+
+/// Infers a provider name when the user supplies a key without naming a provider.
+pub fn infer_provider(key: &str, configured_provider: Option<&str>) -> String {
+    if let Some(configured) = configured_provider
+        && let Ok(normalized) = normalize_provider(configured)
+    {
+        return normalized;
+    }
+    // `sk-ant-` keys are Anthropic's; everything else (including `sk-or-`) is assumed to
+    // be OpenRouter, the default provider.
+    if key.trim().starts_with("sk-ant-") {
+        "anthropic".to_owned()
+    } else {
+        "openrouter".to_owned()
+    }
+}
+
+/// Where a resolved credential came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SecretSource {
+    Env(&'static str),
+    Keyring,
+    FallbackFile(PathBuf),
+    None,
+}
+
+impl fmt::Display for SecretSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SecretSource::Env(var) => write!(f, "environment ({var})"),
+            SecretSource::Keyring => write!(f, "OS keyring"),
+            SecretSource::FallbackFile(path) => write!(f, "file ({})", path.display()),
+            SecretSource::None => write!(f, "none"),
+        }
+    }
+}
+
+/// Where [`CredentialStore::save`] wrote a credential.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SavedTo {
+    Keyring,
+    FallbackFile { path: PathBuf, reason: String },
+}
+
+/// One entry reported by [`CredentialStore::status`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CredentialStatus {
+    pub provider: String,
+    pub source: SecretSource,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    #[error("unknown provider {0:?}: use openrouter, anthropic, openai or openai-compatible")]
+    UnknownProvider(String),
+
+    #[error("API key cannot be empty")]
+    EmptyKey,
+
+    #[error("OS keyring unavailable: {0}")]
+    KeyringUnavailable(String),
+
+    #[error("OS keyring error: {0}")]
+    Keyring(String),
+
+    #[error(
+        "refusing to read {path} with permissions {mode:04o}; run `chmod 600 {}`",
+        path.display()
+    )]
+    InsecurePermissions { path: PathBuf, mode: u32 },
+
+    #[error("cannot access credentials file {path}: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error("cannot parse credentials file {path}: {source}")]
+    Format {
+        path: PathBuf,
+        #[source]
+        source: serde_json::Error,
+    },
+}
+
+/// Abstraction over a keyring backend so tests can swap in an in-memory store.
+pub trait KeyringBackend: Send + Sync {
+    fn get(&self, provider: &str) -> Result<Option<SecretString>, StoreError>;
+    fn set(&self, provider: &str, secret: &SecretString) -> Result<(), StoreError>;
+    fn delete(&self, provider: &str) -> Result<bool, StoreError>;
+}
+
+/// The real OS keyring via `keyring::v1::Entry`.
+#[derive(Debug, Default)]
+pub struct OsKeyring;
+
+impl KeyringBackend for OsKeyring {
+    fn get(&self, provider: &str) -> Result<Option<SecretString>, StoreError> {
+        let entry = keyring::v1::Entry::new(KEYRING_SERVICE, provider).map_err(map_keyring_err)?;
+        match entry.get_password() {
+            Ok(password) => Ok(Some(SecretString::new(password))),
+            Err(keyring::v1::Error::NoEntry) => Ok(None),
+            Err(err) => Err(map_keyring_err(err)),
+        }
+    }
+
+    fn set(&self, provider: &str, secret: &SecretString) -> Result<(), StoreError> {
+        let entry = keyring::v1::Entry::new(KEYRING_SERVICE, provider).map_err(map_keyring_err)?;
+        entry.set_password(secret.expose()).map_err(map_keyring_err)
+    }
+
+    fn delete(&self, provider: &str) -> Result<bool, StoreError> {
+        let entry = keyring::v1::Entry::new(KEYRING_SERVICE, provider).map_err(map_keyring_err)?;
+        match entry.delete_credential() {
+            Ok(()) => Ok(true),
+            Err(keyring::v1::Error::NoEntry) => Ok(false),
+            Err(err) => Err(map_keyring_err(err)),
+        }
+    }
+}
+
+fn map_keyring_err(err: keyring::v1::Error) -> StoreError {
+    match err {
+        keyring::v1::Error::NoDefaultStore
+        | keyring::v1::Error::NoStorageAccess(_)
+        | keyring::v1::Error::PlatformFailure(_) => StoreError::KeyringUnavailable(err.to_string()),
+        other => StoreError::Keyring(other.to_string()),
+    }
+}
+
+/// Reads and writes provider keys using the OS keyring, with a `0600` file fallback.
+pub struct CredentialStore {
+    keyring: Option<Box<dyn KeyringBackend>>,
+    fallback_path: Option<PathBuf>,
+}
+
+impl CredentialStore {
+    /// The default store: OS keyring plus `$GIRDLE_HOME/credentials.json` (or
+    /// `~/.local/share/girdle/credentials.json`) as a headless fallback.
+    pub fn from_env() -> Self {
+        CredentialStore {
+            keyring: Some(Box::new(OsKeyring)),
+            fallback_path: default_credentials_path(),
+        }
+    }
+
+    /// A store using a custom keyring backend and fallback path (for tests).
+    pub fn with_backends(
+        keyring: Option<Box<dyn KeyringBackend>>,
+        fallback_path: Option<PathBuf>,
+    ) -> Self {
+        CredentialStore {
+            keyring,
+            fallback_path,
+        }
+    }
+
+    pub fn fallback_path(&self) -> Option<&Path> {
+        self.fallback_path.as_deref()
+    }
+
+    /// Loads the key for `provider`, checking the OS keyring first, then the fallback file.
+    pub fn load(&self, provider: &str) -> Result<Option<(SecretString, SecretSource)>, StoreError> {
+        let provider = normalize_provider(provider)?;
+        if let Some(keyring) = &self.keyring {
+            match keyring.get(&provider) {
+                Ok(Some(secret)) if !secret.expose().trim().is_empty() => {
+                    return Ok(Some((secret, SecretSource::Keyring)));
+                }
+                Ok(_) => {}
+                Err(StoreError::KeyringUnavailable(_)) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        if let Some(path) = &self.fallback_path
+            && let Some(secret) = read_fallback_key(path, &provider)?
+        {
+            return Ok(Some((secret, SecretSource::FallbackFile(path.clone()))));
+        }
+        Ok(None)
+    }
+
+    /// Saves `secret` for `provider`. Uses the OS keyring when available, else falls back
+    /// to a `0600` file.
+    pub fn save(&self, provider: &str, secret: &SecretString) -> Result<SavedTo, StoreError> {
+        if secret.expose().trim().is_empty() {
+            return Err(StoreError::EmptyKey);
+        }
+        let provider = normalize_provider(provider)?;
+
+        let mut unavailable_reason = None;
+        if let Some(keyring) = &self.keyring {
+            match keyring.set(&provider, secret) {
+                Ok(()) => {
+                    // Remove any stale fallback copy so only one source holds the secret.
+                    if let Some(path) = &self.fallback_path {
+                        let _ = delete_fallback_key(path, &provider);
+                    }
+                    return Ok(SavedTo::Keyring);
+                }
+                Err(StoreError::KeyringUnavailable(reason)) => {
+                    unavailable_reason = Some(reason);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        let Some(path) = &self.fallback_path else {
+            return Err(StoreError::KeyringUnavailable(
+                unavailable_reason.unwrap_or_else(|| "no fallback file path configured".into()),
+            ));
+        };
+        write_fallback_key(path, &provider, secret)?;
+        Ok(SavedTo::FallbackFile {
+            path: path.clone(),
+            reason: unavailable_reason
+                .unwrap_or_else(|| "OS keyring disabled; using fallback file".into()),
+        })
+    }
+
+    /// Removes stored credentials for `provider` from both the OS keyring and fallback file.
+    pub fn delete(&self, provider: &str) -> Result<bool, StoreError> {
+        let provider = normalize_provider(provider)?;
+        let mut removed = false;
+        if let Some(keyring) = &self.keyring {
+            match keyring.delete(&provider) {
+                Ok(deleted) => removed |= deleted,
+                Err(StoreError::KeyringUnavailable(_)) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        if let Some(path) = &self.fallback_path {
+            removed |= delete_fallback_key(path, &provider)?;
+        }
+        Ok(removed)
+    }
+
+    /// Removes stored credentials for all known providers. Returns the providers removed.
+    pub fn delete_all(&self) -> Result<Vec<String>, StoreError> {
+        let mut removed = Vec::new();
+        for &provider in PROVIDERS {
+            if self.delete(provider)? {
+                removed.push(provider.to_owned());
+            }
+        }
+        Ok(removed)
+    }
+
+    /// Lists every configured provider and where its credential lives (env, keyring, or file).
+    pub fn status_with_env(
+        &self,
+        var: impl Fn(&str) -> Option<String>,
+    ) -> Result<Vec<CredentialStatus>, StoreError> {
+        let has_var = |name: &str| var(name).is_some_and(|v| !v.trim().is_empty());
+        let mut out = Vec::new();
+        for &provider in PROVIDERS {
+            let env_var = match provider {
+                "openrouter" => has_var("OPENROUTER_API_KEY").then_some("OPENROUTER_API_KEY"),
+                "anthropic" => has_var("ANTHROPIC_API_KEY").then_some("ANTHROPIC_API_KEY"),
+                "openai" => has_var("OPENAI_API_KEY").then_some("OPENAI_API_KEY"),
+                _ => None,
+            };
+            if let Some(var_name) = env_var {
+                out.push(CredentialStatus {
+                    provider: provider.to_owned(),
+                    source: SecretSource::Env(var_name),
+                });
+                continue;
+            }
+            if let Some((_, source)) = self.load(provider)? {
+                out.push(CredentialStatus {
+                    provider: provider.to_owned(),
+                    source,
+                });
+            }
+        }
+        if has_var("GIRDLE_API_KEY") {
+            out.push(CredentialStatus {
+                provider: "override".to_owned(),
+                source: SecretSource::Env("GIRDLE_API_KEY"),
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn status(&self) -> Result<Vec<CredentialStatus>, StoreError> {
+        self.status_with_env(|name| std::env::var(name).ok())
+    }
+}
+
+/// `$GIRDLE_HOME/credentials.json`, `$XDG_DATA_HOME/girdle/credentials.json`, or
+/// `~/.local/share/girdle/credentials.json`.
+pub fn default_credentials_path() -> Option<PathBuf> {
+    let env = |name| std::env::var_os(name).filter(|value| !value.is_empty());
+    let home = env("GIRDLE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| env("XDG_DATA_HOME").map(|dir| PathBuf::from(dir).join("girdle")))
+        .or_else(|| env("HOME").map(|dir| PathBuf::from(dir).join(".local/share/girdle")))?;
+    Some(home.join("credentials.json"))
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct CredentialsFile {
+    version: u32,
+    keys: BTreeMap<String, String>,
+}
+
+fn read_fallback_file(path: &Path) -> Result<Option<CredentialsFile>, StoreError> {
+    let metadata = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(StoreError::Io {
+                path: path.to_path_buf(),
+                source: err,
+            });
+        }
+    };
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = metadata.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            return Err(StoreError::InsecurePermissions {
+                path: path.to_path_buf(),
+                mode,
+            });
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = metadata;
+
+    let mut contents = String::new();
+    let mut file = File::open(path).map_err(|source| StoreError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    file.read_to_string(&mut contents)
+        .map_err(|source| StoreError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    if contents.trim().is_empty() {
+        return Ok(None);
+    }
+    let parsed: CredentialsFile =
+        serde_json::from_str(&contents).map_err(|source| StoreError::Format {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    Ok(Some(parsed))
+}
+
+fn read_fallback_key(path: &Path, provider: &str) -> Result<Option<SecretString>, StoreError> {
+    let Some(file) = read_fallback_file(path)? else {
+        return Ok(None);
+    };
+    Ok(file
+        .keys
+        .get(provider)
+        .filter(|value| !value.trim().is_empty())
+        .map(|value| SecretString::new(value.clone())))
+}
+
+fn write_fallback_key(
+    path: &Path,
+    provider: &str,
+    secret: &SecretString,
+) -> Result<(), StoreError> {
+    let mut data = match read_fallback_file(path) {
+        Ok(Some(existing)) => existing,
+        Ok(None) => CredentialsFile {
+            version: 1,
+            keys: BTreeMap::new(),
+        },
+        Err(err) => return Err(err),
+    };
+    data.version = 1;
+    data.keys
+        .insert(provider.to_owned(), secret.expose().to_owned());
+    write_credentials_file(path, &data)
+}
+
+fn delete_fallback_key(path: &Path, provider: &str) -> Result<bool, StoreError> {
+    let Some(mut data) = read_fallback_file(path)? else {
+        return Ok(false);
+    };
+    let existed = data.keys.remove(provider).is_some();
+    if !existed {
+        return Ok(false);
+    }
+    if data.keys.is_empty() {
+        match std::fs::remove_file(path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(StoreError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                });
+            }
+        }
+    } else {
+        write_credentials_file(path, &data)?;
+    }
+    Ok(true)
+}
+
+fn write_credentials_file(path: &Path, data: &CredentialsFile) -> Result<(), StoreError> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(parent).map_err(|source| StoreError::Io {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+    }
+
+    let json = serde_json::to_string_pretty(data).map_err(|source| StoreError::Format {
+        path: path.to_path_buf(),
+        source,
+    })?;
+
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path).map_err(|source| StoreError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(
+            |source| StoreError::Io {
+                path: path.to_path_buf(),
+                source,
+            },
+        )?;
+    }
+    file.write_all(json.as_bytes())
+        .and_then(|()| file.write_all(b"\n"))
+        .map_err(|source| StoreError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct MemoryKeyring {
+        available: bool,
+        entries: Mutex<HashMap<String, String>>,
+    }
+
+    impl MemoryKeyring {
+        fn working() -> Self {
+            MemoryKeyring {
+                available: true,
+                entries: Mutex::new(HashMap::new()),
+            }
+        }
+
+        fn unavailable() -> Self {
+            MemoryKeyring {
+                available: false,
+                entries: Mutex::new(HashMap::new()),
+            }
+        }
+    }
+
+    impl KeyringBackend for MemoryKeyring {
+        fn get(&self, provider: &str) -> Result<Option<SecretString>, StoreError> {
+            if !self.available {
+                return Err(StoreError::KeyringUnavailable("no dbus".into()));
+            }
+            Ok(self
+                .entries
+                .lock()
+                .unwrap()
+                .get(provider)
+                .map(|s| SecretString::new(s.clone())))
+        }
+
+        fn set(&self, provider: &str, secret: &SecretString) -> Result<(), StoreError> {
+            if !self.available {
+                return Err(StoreError::KeyringUnavailable("no dbus".into()));
+            }
+            self.entries
+                .lock()
+                .unwrap()
+                .insert(provider.to_owned(), secret.expose().to_owned());
+            Ok(())
+        }
+
+        fn delete(&self, provider: &str) -> Result<bool, StoreError> {
+            if !self.available {
+                return Err(StoreError::KeyringUnavailable("no dbus".into()));
+            }
+            Ok(self.entries.lock().unwrap().remove(provider).is_some())
+        }
+    }
+
+    #[test]
+    fn saves_to_keyring_and_clears_stale_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let fallback = dir.path().join("nested/credentials.json");
+        let unavailable_store = CredentialStore::with_backends(
+            Some(Box::new(MemoryKeyring::unavailable())),
+            Some(fallback.clone()),
+        );
+        unavailable_store
+            .save("openrouter", &SecretString::new("old-key"))
+            .unwrap();
+        assert!(fallback.exists());
+
+        let store = CredentialStore::with_backends(
+            Some(Box::new(MemoryKeyring::working())),
+            Some(fallback.clone()),
+        );
+        let saved = store
+            .save("openrouter", &SecretString::new("new-key"))
+            .unwrap();
+        assert_eq!(saved, SavedTo::Keyring);
+        assert!(!fallback.exists());
+
+        let (loaded, source) = store.load("openrouter").unwrap().unwrap();
+        assert_eq!(loaded.expose(), "new-key");
+        assert_eq!(source, SecretSource::Keyring);
+    }
+
+    #[test]
+    fn falls_back_to_0600_file_when_keyring_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let fallback = dir.path().join("girdle/credentials.json");
+        let store = CredentialStore::with_backends(
+            Some(Box::new(MemoryKeyring::unavailable())),
+            Some(fallback.clone()),
+        );
+        let saved = store
+            .save("openrouter", &SecretString::new("sk-or-fallback"))
+            .unwrap();
+        assert!(matches!(saved, SavedTo::FallbackFile { .. }));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let file_mode = std::fs::metadata(&fallback).unwrap().permissions().mode() & 0o777;
+            assert_eq!(file_mode, 0o600);
+            let dir_mode = std::fs::metadata(fallback.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(dir_mode, 0o700);
+        }
+
+        let (loaded, source) = store.load("openrouter").unwrap().unwrap();
+        assert_eq!(loaded.expose(), "sk-or-fallback");
+        assert_eq!(source, SecretSource::FallbackFile(fallback.clone()));
+
+        assert!(store.delete("openrouter").unwrap());
+        assert!(!fallback.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_insecure_fallback_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fallback = dir.path().join("credentials.json");
+        std::fs::write(&fallback, r#"{"version":1,"keys":{"openrouter":"leak"}}"#).unwrap();
+        std::fs::set_permissions(&fallback, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let store = CredentialStore::with_backends(None, Some(fallback));
+        let err = store.load("openrouter").unwrap_err();
+        assert!(matches!(
+            err,
+            StoreError::InsecurePermissions { mode: 0o644, .. }
+        ));
+    }
+
+    #[test]
+    fn infers_provider_from_key_prefix() {
+        assert_eq!(infer_provider("sk-ant-api03-xyz", None), "anthropic");
+        assert_eq!(infer_provider("sk-or-v1-xyz", None), "openrouter");
+        assert_eq!(infer_provider("custom-key", None), "openrouter");
+        assert_eq!(infer_provider("sk-ant-xyz", Some("openai")), "openai");
+    }
+}

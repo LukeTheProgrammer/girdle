@@ -16,6 +16,15 @@ const DEFAULT_TIMEOUT_SECS: u64 = 120;
 /// and the full text is saved to a log file the model can read.
 const MAX_BYTES: usize = 30_000;
 
+/// Environment variables scrubbed from `bash` child processes so provider credentials
+/// never leak into shell commands, build scripts, or test runs.
+pub const SCRUBBED_ENV_VARS: &[&str] = &[
+    "OPENROUTER_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "OPENAI_API_KEY",
+    "GIRDLE_API_KEY",
+];
+
 /// Runs a shell command with `bash -c`.
 pub struct Bash;
 
@@ -57,18 +66,7 @@ impl Tool for Bash {
         let input: BashInput = serde_json::from_value(input)?;
         let timeout = Duration::from_secs(input.timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS));
 
-        let mut command = Command::new("bash");
-        command
-            .arg("-c")
-            .arg(&input.command)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            // If this future is dropped (timeout or cancel), bash itself is killed.
-            .kill_on_drop(true);
-        // Start bash in a new process group, so everything it starts can be killed together.
-        #[cfg(unix)]
-        command.process_group(0);
+        let mut command = build_command(&input.command);
 
         let child = command
             .spawn()
@@ -104,6 +102,26 @@ impl Tool for Bash {
             None => Err(ToolError::Failed(format!("{text}\n[killed by a signal]"))),
         }
     }
+}
+
+/// Builds the `bash -c` command with provider secret env vars scrubbed.
+fn build_command(script: &str) -> Command {
+    let mut command = Command::new("bash");
+    command
+        .arg("-c")
+        .arg(script)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        // If this future is dropped (timeout or cancel), bash itself is killed.
+        .kill_on_drop(true);
+    for var in SCRUBBED_ENV_VARS {
+        command.env_remove(var);
+    }
+    // Start bash in a new process group, so everything it starts can be killed together.
+    #[cfg(unix)]
+    command.process_group(0);
+    command
 }
 
 /// Cuts long output to its start and end, saving the full text to a log file first.
@@ -245,5 +263,18 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         panic!("background sleep {pid} is still running");
+    }
+
+    #[test]
+    fn scrubs_provider_api_key_env_vars() {
+        let cmd = build_command("env");
+        let removed: Vec<&str> = cmd
+            .as_std()
+            .get_envs()
+            .filter_map(|(k, v)| v.is_none().then(|| k.to_str()).flatten())
+            .collect();
+        for var in SCRUBBED_ENV_VARS {
+            assert!(removed.contains(var), "{var} was not scrubbed");
+        }
     }
 }

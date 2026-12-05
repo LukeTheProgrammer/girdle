@@ -6,7 +6,9 @@
 //! OpenAI, Groq, Gemini, Ollama and others), which [`openai`] translates.
 
 use crate::anthropic::{self, ClientError, MessagesRequest, StreamEvent};
+use crate::credentials::{CredentialStore, SecretSource, StoreError, normalize_provider};
 use crate::openai;
+use crate::secret::SecretString;
 
 /// OpenRouter's OpenAI-compatible endpoint.
 pub const OPENROUTER_BASE_URL: &str = "https://openrouter.ai/api/v1";
@@ -19,7 +21,7 @@ pub const ANTHROPIC_DEFAULT_MODEL: &str = "claude-opus-5-5";
 const APP_NAME: &str = "Girdle";
 
 /// The model API to send requests to.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub enum Provider {
     Anthropic(anthropic::Client),
     /// An OpenAI-compatible API, with a label for messages (such as `openrouter`) and the
@@ -29,6 +31,13 @@ pub enum Provider {
         label: String,
         default_model: Option<String>,
     },
+}
+
+/// A resolved provider paired with where its API key came from.
+#[derive(Clone)]
+pub struct ResolvedProvider {
+    pub provider: Provider,
+    pub source: SecretSource,
 }
 
 impl From<anthropic::Client> for Provider {
@@ -51,11 +60,10 @@ impl From<openai::Client> for Provider {
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ProviderError {
     #[error(
-        "no API key found: set OPENROUTER_API_KEY or ANTHROPIC_API_KEY (in the environment or \
-         a .env file), or set GIRDLE_PROVIDER"
+        "no API key configured: run /login or /auth, or set OPENROUTER_API_KEY / ANTHROPIC_API_KEY"
     )]
     NoKey,
-    #[error("GIRDLE_PROVIDER={0} needs {1} to be set")]
+    #[error("GIRDLE_PROVIDER={0} needs {1} to be set (or saved with `girdle auth set {0}`)")]
     MissingKey(String, &'static str),
     #[error("GIRDLE_PROVIDER=openai-compatible needs GIRDLE_BASE_URL to be set")]
     MissingBaseUrl,
@@ -63,12 +71,47 @@ pub enum ProviderError {
         "unknown GIRDLE_PROVIDER {0:?}: use anthropic, openrouter, openai or openai-compatible"
     )]
     Unknown(String),
+    #[error("{0}")]
+    Store(String),
+}
+
+impl From<StoreError> for ProviderError {
+    fn from(err: StoreError) -> Self {
+        match err {
+            StoreError::UnknownProvider(other) => ProviderError::Unknown(other),
+            other => ProviderError::Store(other.to_string()),
+        }
+    }
 }
 
 impl Provider {
-    /// Picks the provider from environment variables. See [`Provider::from_vars`].
+    /// Picks the provider from environment variables only. See [`Provider::from_vars`].
     pub fn from_env() -> Result<Self, ProviderError> {
         Self::from_vars(|name| std::env::var(name).ok())
+    }
+
+    /// Picks the provider from environment variables first, then `store` (OS keyring and
+    /// locked-down fallback file).
+    pub fn from_store(store: &CredentialStore) -> Result<ResolvedProvider, ProviderError> {
+        Self::resolve_with(Some(store), |name| std::env::var(name).ok())
+    }
+
+    /// Builds a provider for `kind` using an explicit `key` and environment overrides such
+    /// as `GIRDLE_BASE_URL`.
+    pub fn from_key(kind: &str, key: SecretString) -> Result<Self, ProviderError> {
+        Self::from_key_with_vars(kind, key, |name| std::env::var(name).ok())
+    }
+
+    /// Builds a provider for `kind` using an explicit `key` and `var` for non-secret settings.
+    pub fn from_key_with_vars(
+        kind: &str,
+        key: SecretString,
+        var: impl Fn(&str) -> Option<String>,
+    ) -> Result<Self, ProviderError> {
+        let kind = normalize_provider(kind)?;
+        let var = |name: &str| var(name).filter(|value| !value.trim().is_empty());
+        let base_override = var("GIRDLE_BASE_URL");
+        build_provider(&kind, Some(key), base_override, &var)
     }
 
     /// Picks the provider from variables read through `var`:
@@ -80,68 +123,58 @@ impl Provider {
     /// - `GIRDLE_BASE_URL` overrides the base URL and `GIRDLE_API_KEY` the key, for any
     ///   provider. `ANTHROPIC_BASE_URL` still works for Anthropic.
     pub fn from_vars(var: impl Fn(&str) -> Option<String>) -> Result<Self, ProviderError> {
+        Self::resolve_with(None, var).map(|resolved| resolved.provider)
+    }
+
+    /// Resolves the provider from `var` first, falling back to `store` when provided.
+    pub fn resolve_with(
+        store: Option<&CredentialStore>,
+        var: impl Fn(&str) -> Option<String>,
+    ) -> Result<ResolvedProvider, ProviderError> {
         let var = |name: &str| var(name).filter(|value| !value.trim().is_empty());
-        let key_override = var("GIRDLE_API_KEY");
+        let key_override = var("GIRDLE_API_KEY").map(SecretString::new);
         let base_override = var("GIRDLE_BASE_URL");
 
-        let kind = match var("GIRDLE_PROVIDER") {
-            Some(kind) => kind.trim().to_ascii_lowercase(),
-            None if var("OPENROUTER_API_KEY").is_some() => "openrouter".to_owned(),
-            None if var("ANTHROPIC_API_KEY").is_some() => "anthropic".to_owned(),
-            None if key_override.is_some() && base_override.is_some() => {
-                "openai-compatible".to_owned()
-            }
-            None => return Err(ProviderError::NoKey),
-        };
-        let key = |name: &'static str| {
-            key_override
-                .clone()
-                .or_else(|| var(name))
-                .ok_or_else(|| ProviderError::MissingKey(kind.clone(), name))
+        let kind = if let Some(kind) = var("GIRDLE_PROVIDER") {
+            kind.trim().to_ascii_lowercase()
+        } else if var("OPENROUTER_API_KEY").is_some() {
+            "openrouter".to_owned()
+        } else if var("ANTHROPIC_API_KEY").is_some() {
+            "anthropic".to_owned()
+        } else if key_override.is_some() && base_override.is_some() {
+            "openai-compatible".to_owned()
+        } else if let Some(store) = store {
+            return resolve_from_store(store, key_override, base_override, &var);
+        } else {
+            return Err(ProviderError::NoKey);
         };
 
-        Ok(match kind.as_str() {
-            "anthropic" => {
-                let base_url = base_override
-                    .or_else(|| var("ANTHROPIC_BASE_URL"))
-                    .unwrap_or_else(|| anthropic::DEFAULT_BASE_URL.to_owned());
-                Provider::Anthropic(anthropic::Client::new(key("ANTHROPIC_API_KEY")?, base_url))
-            }
-            "openrouter" => {
-                let base_url = base_override.unwrap_or_else(|| OPENROUTER_BASE_URL.to_owned());
-                let mut client = openai::Client::new(base_url, Some(key("OPENROUTER_API_KEY")?))
-                    .with_header("X-Title", APP_NAME);
-                // OpenRouter attributes requests to an app by its referer URL. None is sent
-                // unless one is configured.
-                if let Some(url) = var("GIRDLE_APP_URL") {
-                    client = client.with_header("HTTP-Referer", url);
-                }
-                Provider::OpenAi {
-                    client,
-                    label: "openrouter".to_owned(),
-                    default_model: Some(OPENROUTER_DEFAULT_MODEL.to_owned()),
-                }
-            }
-            "openai" => {
-                let base_url =
-                    base_override.unwrap_or_else(|| "https://api.openai.com/v1".to_owned());
-                Provider::OpenAi {
-                    client: openai::Client::new(base_url, Some(key("OPENAI_API_KEY")?)),
-                    label: "openai".to_owned(),
-                    default_model: None,
-                }
-            }
-            "openai-compatible" | "openai_compatible" | "compatible" => {
-                let base_url = base_override.ok_or(ProviderError::MissingBaseUrl)?;
-                // Local servers such as Ollama need no key.
-                Provider::OpenAi {
-                    client: openai::Client::new(base_url, key_override),
-                    label: "openai-compatible".to_owned(),
-                    default_model: None,
-                }
-            }
-            _ => return Err(ProviderError::Unknown(kind)),
-        })
+        let env_var = provider_env_var(&kind);
+        let (api_key, source) = if let Some(override_key) = key_override {
+            (Some(override_key), SecretSource::Env("GIRDLE_API_KEY"))
+        } else if let Some(var_name) = env_var
+            && let Some(env_key) = var(var_name)
+        {
+            (
+                Some(SecretString::new(env_key)),
+                SecretSource::Env(var_name),
+            )
+        } else if let Some(store) = store
+            && let Some(normalized) = normalize_provider(&kind).ok()
+            && let Some((stored, source)) = store.load(&normalized)?
+        {
+            (Some(stored), source)
+        } else if kind == "openai-compatible" || kind == "openai_compatible" || kind == "compatible"
+        {
+            (None, SecretSource::None)
+        } else if let Some(var_name) = env_var {
+            return Err(ProviderError::MissingKey(kind, var_name));
+        } else {
+            return Err(ProviderError::Unknown(kind));
+        };
+
+        let provider = build_provider(&kind, api_key, base_override, &var)?;
+        Ok(ResolvedProvider { provider, source })
     }
 
     /// A short name for messages, such as `openrouter`.
@@ -149,6 +182,14 @@ impl Provider {
         match self {
             Provider::Anthropic(_) => "anthropic",
             Provider::OpenAi { label, .. } => label,
+        }
+    }
+
+    /// The active API key, if this provider uses one.
+    pub fn secret(&self) -> Option<&SecretString> {
+        match self {
+            Provider::Anthropic(client) => Some(client.secret()),
+            Provider::OpenAi { client, .. } => client.secret(),
         }
     }
 
@@ -176,6 +217,96 @@ impl Provider {
             Provider::OpenAi { client, .. } => ReplyStream::OpenAi(client.stream(request).await?),
         })
     }
+}
+
+fn provider_env_var(kind: &str) -> Option<&'static str> {
+    match kind {
+        "anthropic" => Some("ANTHROPIC_API_KEY"),
+        "openrouter" => Some("OPENROUTER_API_KEY"),
+        "openai" => Some("OPENAI_API_KEY"),
+        _ => None,
+    }
+}
+
+fn resolve_from_store(
+    store: &CredentialStore,
+    key_override: Option<SecretString>,
+    base_override: Option<String>,
+    var: &dyn Fn(&str) -> Option<String>,
+) -> Result<ResolvedProvider, ProviderError> {
+    for &provider_name in crate::credentials::PROVIDERS {
+        if provider_name == "openai-compatible" && base_override.is_none() {
+            continue;
+        }
+        if let Some((stored_key, source)) = store.load(provider_name)? {
+            let (api_key, source) = match key_override {
+                Some(override_key) => (override_key, SecretSource::Env("GIRDLE_API_KEY")),
+                None => (stored_key, source),
+            };
+            let provider = build_provider(provider_name, Some(api_key), base_override, var)?;
+            return Ok(ResolvedProvider { provider, source });
+        }
+    }
+    Err(ProviderError::NoKey)
+}
+
+fn build_provider(
+    kind: &str,
+    api_key: Option<SecretString>,
+    base_override: Option<String>,
+    var: &dyn Fn(&str) -> Option<String>,
+) -> Result<Provider, ProviderError> {
+    let require_key = |env_name: &'static str| {
+        api_key
+            .clone()
+            .ok_or_else(|| ProviderError::MissingKey(kind.to_owned(), env_name))
+    };
+
+    Ok(match kind {
+        "anthropic" => {
+            let base_url = base_override
+                .or_else(|| var("ANTHROPIC_BASE_URL"))
+                .unwrap_or_else(|| anthropic::DEFAULT_BASE_URL.to_owned());
+            Provider::Anthropic(anthropic::Client::new(
+                require_key("ANTHROPIC_API_KEY")?,
+                base_url,
+            ))
+        }
+        "openrouter" => {
+            let base_url = base_override.unwrap_or_else(|| OPENROUTER_BASE_URL.to_owned());
+            let mut client =
+                openai::Client::new(base_url, Some(require_key("OPENROUTER_API_KEY")?))
+                    .with_header("X-Title", APP_NAME);
+            // OpenRouter attributes requests to an app by its referer URL. None is sent
+            // unless one is configured.
+            if let Some(url) = var("GIRDLE_APP_URL") {
+                client = client.with_header("HTTP-Referer", url);
+            }
+            Provider::OpenAi {
+                client,
+                label: "openrouter".to_owned(),
+                default_model: Some(OPENROUTER_DEFAULT_MODEL.to_owned()),
+            }
+        }
+        "openai" => {
+            let base_url = base_override.unwrap_or_else(|| "https://api.openai.com/v1".to_owned());
+            Provider::OpenAi {
+                client: openai::Client::new(base_url, Some(require_key("OPENAI_API_KEY")?)),
+                label: "openai".to_owned(),
+                default_model: None,
+            }
+        }
+        "openai-compatible" | "openai_compatible" | "compatible" => {
+            let base_url = base_override.ok_or(ProviderError::MissingBaseUrl)?;
+            // Local servers such as Ollama need no key.
+            Provider::OpenAi {
+                client: openai::Client::new(base_url, api_key),
+                label: "openai-compatible".to_owned(),
+                default_model: None,
+            }
+        }
+        _ => return Err(ProviderError::Unknown(kind.to_owned())),
+    })
 }
 
 /// The events of one streamed reply, from either API.
@@ -280,6 +411,55 @@ mod tests {
         assert_eq!(
             pick(&[("GIRDLE_PROVIDER", "nope")]).err(),
             Some(ProviderError::Unknown("nope".into()))
+        );
+    }
+
+    struct StubKeyring(HashMap<String, String>);
+
+    impl crate::credentials::KeyringBackend for StubKeyring {
+        fn get(&self, provider: &str) -> Result<Option<SecretString>, StoreError> {
+            Ok(self.0.get(provider).map(|s| SecretString::new(s.clone())))
+        }
+        fn set(&self, _provider: &str, _secret: &SecretString) -> Result<(), StoreError> {
+            Ok(())
+        }
+        fn delete(&self, _provider: &str) -> Result<bool, StoreError> {
+            Ok(false)
+        }
+    }
+
+    #[test]
+    fn resolves_from_keyring_and_env_takes_precedence() {
+        let mut entries = HashMap::new();
+        entries.insert("openrouter".to_owned(), "sk-or-keyring".to_owned());
+        entries.insert("anthropic".to_owned(), "sk-ant-keyring".to_owned());
+        let store = CredentialStore::with_backends(Some(Box::new(StubKeyring(entries))), None);
+
+        // With no env vars, OpenRouter from keyring wins by default.
+        let resolved = Provider::resolve_with(Some(&store), |_| None).unwrap();
+        assert_eq!(resolved.provider.label(), "openrouter");
+        assert_eq!(resolved.source, SecretSource::Keyring);
+        assert_eq!(
+            resolved.provider.secret().unwrap().expose(),
+            "sk-or-keyring"
+        );
+
+        // Env var overrides keyring for the same provider.
+        let env_vars: HashMap<String, String> =
+            [("OPENROUTER_API_KEY".into(), "sk-or-env".into())].into();
+        let resolved = Provider::resolve_with(Some(&store), |k| env_vars.get(k).cloned()).unwrap();
+        assert_eq!(resolved.source, SecretSource::Env("OPENROUTER_API_KEY"));
+        assert_eq!(resolved.provider.secret().unwrap().expose(), "sk-or-env");
+
+        // GIRDLE_PROVIDER selects the matching keyring entry.
+        let env_vars: HashMap<String, String> =
+            [("GIRDLE_PROVIDER".into(), "anthropic".into())].into();
+        let resolved = Provider::resolve_with(Some(&store), |k| env_vars.get(k).cloned()).unwrap();
+        assert_eq!(resolved.provider.label(), "anthropic");
+        assert_eq!(resolved.source, SecretSource::Keyring);
+        assert_eq!(
+            resolved.provider.secret().unwrap().expose(),
+            "sk-ant-keyring"
         );
     }
 }

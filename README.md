@@ -23,8 +23,8 @@ This builds a release binary at `~/.local/bin/girdle`; make sure `~/.local/bin` 
 `PATH`. Run the same command again to update after pulling changes. To run from the source
 tree without installing, use `cargo run -p girdle-tui`.
 
-Girdle needs an API key for a model provider; see [Providers](#providers) and
-[Where to put the key](#where-to-put-the-key).
+Girdle needs an API key for a model provider; see [API keys](#api-keys) and
+[Providers](#providers).
 
 ## Run
 
@@ -63,46 +63,73 @@ Compaction is a Messages API feature, so it only happens with the Anthropic prov
 an OpenAI-compatible provider the whole conversation is sent every time, up to the model's
 context window.
 
+## API keys
+
+The easiest way is to log in from inside Girdle:
+
+- `/login`: log in to OpenRouter in your browser. Girdle opens the OpenRouter sign-in page,
+  waits for it on a temporary `localhost` port (OAuth with PKCE), and receives a new
+  OpenRouter API key for your account.
+- `/auth` or `/auth <provider>`: paste a key for `openrouter`, `anthropic`, `openai` or
+  `openai-compatible` into a masked prompt. Without a provider, an `sk-ant-` key is saved
+  for Anthropic and anything else for OpenRouter.
+- `/auth status`: show which keys are stored, where, and which one is in use.
+- `/logout [provider]`: delete the stored key for one provider, or all of them.
+
+The same is available from the shell:
+
+```sh
+girdle auth login                         # browser login to OpenRouter
+girdle auth set [provider]                # masked prompt for a key
+girdle auth set openrouter --stdin < key  # read the key from stdin (e.g. a password manager)
+girdle auth status
+girdle auth delete [provider]
+```
+
+Keys are stored in the OS keyring (Secret Service on Linux, Keychain on macOS, Credential
+Manager on Windows) under the service name `girdle`. If no keyring is available, for example
+on a headless server, they go to `~/.local/share/girdle/credentials.json` (or
+`$GIRDLE_HOME/credentials.json`) instead, created readable by you only; Girdle refuses to
+read that file if its permissions are looser.
+
+Keys never enter the conversation, the transcript or the session files. Girdle also keeps
+them away from the model: the `bash` tool runs without the provider key variables in its
+environment, the file tools refuse to touch Girdle's credential files and other well-known
+secret locations (`~/.ssh`, `~/.aws`, `~/.gnupg`, ...), reading a file outside the working
+directory asks for approval, and any copy of an active key in tool output or error messages
+is replaced with `[REDACTED]`.
+
+### Environment variables
+
+Keys in environment variables still work, and they win over stored keys:
+`OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or `GIRDLE_API_KEY` for any
+provider. Girdle no longer reads `.env` files. If you used to load a `.env` from your shell
+profile, move the key into the keyring and drop that line:
+
+```sh
+girdle auth set openrouter          # paste the key
+# then remove the line that loads it from ~/.bashrc, and open a new shell
+```
+
 ## Providers
 
 Girdle talks to either the Anthropic Messages API or any OpenAI-compatible chat-completions
-API (OpenRouter, OpenAI, Groq, Gemini's OpenAI endpoint, Ollama, ...). Settings come from the
-environment, or from a `.env` file in the current directory or a parent; variables already
-set in the environment win over the file. `.env` is in `.gitignore`: never commit it.
-
-### Where to put the key
-
-A `.env` is only found in the directory Girdle starts in or a parent, so a key kept in the
-repository works only when you run Girdle there. To use `girdle` in any project, keep the
-settings in one private file and load it from your shell:
-
-```sh
-mkdir -p ~/.config/girdle
-$EDITOR ~/.config/girdle/.env      # e.g. OPENROUTER_API_KEY=sk-or-v1-your-key-here
-chmod 600 ~/.config/girdle/.env
-```
-
-Then add this line to `~/.bashrc` (or your shell's equivalent) and open a new shell:
-
-```sh
-[ -f ~/.config/girdle/.env ] && { set -a; . ~/.config/girdle/.env; set +a; }
-```
-
-`set -a` exports every variable the file sets, so the lines need no `export` prefix. The key
-is then in the environment of every program started from that shell, not only Girdle.
+API (OpenRouter, OpenAI, Groq, Gemini's OpenAI endpoint, Ollama, ...).
 
 The provider is picked like this:
 
 1. `GIRDLE_PROVIDER`, if set: `openrouter`, `anthropic`, `openai` or `openai-compatible`.
-2. Otherwise OpenRouter, if `OPENROUTER_API_KEY` is set.
-3. Otherwise Anthropic, if `ANTHROPIC_API_KEY` is set.
+2. Otherwise OpenRouter, if `OPENROUTER_API_KEY` is set, then Anthropic, if
+   `ANTHROPIC_API_KEY` is set.
+3. Otherwise the first stored key, in the order OpenRouter, Anthropic, OpenAI.
+4. With no key at all, Girdle still starts and asks you to run `/login` or `/auth`.
 
-### OpenRouter (default when its key is set)
+### OpenRouter (the default)
+
+Run `/login` (or `girdle auth login`), or store a key you already have with `/auth
+openrouter`. Optional settings:
 
 ```sh
-# .env
-OPENROUTER_API_KEY=sk-or-v1-your-key-here
-# Optional:
 # GIRDLE_MODEL=baidu/ernie-5.5-flash-preview:free
 # GIRDLE_APP_URL=https://example.com/your-app   # sent as HTTP-Referer
 ```
@@ -124,27 +151,22 @@ live tool-call test below. Paid models work the same way, without the `:free` su
 
 ### Anthropic
 
-```sh
-# .env
-ANTHROPIC_API_KEY=sk-ant-your-key-here
-```
-
-The default model is `claude-opus-5-5`. If both keys are set, add
-`GIRDLE_PROVIDER=anthropic` to use this one.
+Store the key with `/auth anthropic` (or `girdle auth set anthropic`). The default model is
+`claude-opus-5-5`. If you also have an OpenRouter key, set `GIRDLE_PROVIDER=anthropic` to
+use this one.
 
 ### Other OpenAI-compatible APIs
 
 ```sh
-# OpenAI
-GIRDLE_PROVIDER=openai
-OPENAI_API_KEY=sk-your-key-here
-GIRDLE_MODEL=gpt-model-id
+# OpenAI: store the key with `girdle auth set openai`, then
+export GIRDLE_PROVIDER=openai
+export GIRDLE_MODEL=gpt-model-id
 
-# Anything else: give the base URL (including /v1 or similar) and, if needed, a key
-GIRDLE_PROVIDER=openai-compatible
-GIRDLE_BASE_URL=http://localhost:11434/v1     # Ollama
-GIRDLE_MODEL=qwen3:32b
-# GIRDLE_API_KEY=your-key-here
+# Anything else: give the base URL (including /v1 or similar); store a key with
+# `girdle auth set openai-compatible` if the server needs one
+export GIRDLE_PROVIDER=openai-compatible
+export GIRDLE_BASE_URL=http://localhost:11434/v1     # Ollama
+export GIRDLE_MODEL=qwen3:32b
 ```
 
 `GIRDLE_MODEL` is required for these, since there is no sensible default.
@@ -153,7 +175,7 @@ GIRDLE_MODEL=qwen3:32b
 
 - `GIRDLE_PROVIDER`: `openrouter`, `anthropic`, `openai` or `openai-compatible`
 - `GIRDLE_BASE_URL`: API base URL, for any provider
-- `GIRDLE_API_KEY`: API key, overriding the provider's own variable
+- `GIRDLE_API_KEY`: API key, overriding stored keys and the provider's own variable
 - `GIRDLE_MODEL`: model id (default: the provider's default, see above)
 - `GIRDLE_MAX_TOKENS`: longest reply in tokens (default 64000 for Anthropic, 32000 otherwise)
 - `GIRDLE_EFFORT`: `low`, `medium`, `high`, `xhigh` or `max` (default `high`; Anthropic only)
@@ -170,10 +192,11 @@ cargo clippy --workspace --all-targets
 cargo test --workspace
 ```
 
-To check a provider for real (it needs network access and a key; it is ignored by default):
+To check a provider for real (it needs network access and a key in the environment; it is
+ignored by default):
 
 ```sh
-set -a; . ./.env; set +a
+export OPENROUTER_API_KEY=...   # or read it from your password manager
 cargo test -p girdle-core --test live_provider -- --ignored --nocapture
 ```
 

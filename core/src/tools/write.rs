@@ -5,7 +5,7 @@ use schemars::{JsonSchema, Schema};
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::str_field;
+use super::{check_sensitive_path, str_field};
 use crate::tool::{Tool, ToolError, ToolOutput, schema_for};
 
 /// Creates or overwrites a file.
@@ -49,6 +49,7 @@ impl Tool for Write {
 
     async fn run(&self, input: Value) -> Result<ToolOutput, ToolError> {
         let input: WriteInput = serde_json::from_value(input)?;
+        check_sensitive_path(&input.path, None)?;
         let path = Path::new(&input.path);
         let fail =
             |err: std::io::Error| ToolError::Failed(format!("cannot write {}: {err}", input.path));

@@ -5,7 +5,7 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use girdle_core::transcript::TranscriptEntry;
-use girdle_core::{AgentEvent, ToolCallId};
+use girdle_core::{AgentEvent, SecretString, ToolCallId};
 
 use crate::history::HistoryCell;
 use crate::input::Input;
@@ -21,7 +21,34 @@ pub enum Action {
     Deny(ToolCallId),
     /// Stop the current turn.
     Cancel,
+    /// Start the OpenRouter OAuth PKCE browser login flow.
+    StartLogin,
+    /// Cancel an in-flight OAuth PKCE login.
+    CancelLogin,
+    /// Save a manually pasted API key from `/auth`.
+    SaveApiKey {
+        provider: Option<String>,
+        key: SecretString,
+    },
+    /// Show configured providers and storage backends.
+    AuthStatus,
+    /// Delete stored credentials (for one provider, or all).
+    Logout {
+        provider: Option<String>,
+    },
     Quit,
+}
+
+/// Interactive authentication prompt shown instead of the live reply area.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthPrompt {
+    BrowserLogin {
+        auth_url: String,
+    },
+    PasteKey {
+        provider: Option<String>,
+        input: Input,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,12 +77,15 @@ pub struct Approval {
 pub struct App {
     /// Shown in the input box's title.
     pub model: String,
+    /// False when no API key is configured yet.
+    pub authenticated: bool,
     pub input: Input,
     /// The part of the reply that is still streaming and not yet in the scrollback.
     pub live: String,
     /// Every tool call this session, oldest first.
     pub activity: Vec<ToolActivity>,
     pub approval: Option<Approval>,
+    pub auth_prompt: Option<AuthPrompt>,
     /// True while the agent is working on a turn.
     pub busy: bool,
     /// Finished cells waiting to be written to the scrollback.
@@ -66,13 +96,23 @@ impl App {
     pub fn new(model: impl Into<String>) -> Self {
         App {
             model: model.into(),
+            authenticated: true,
             input: Input::default(),
             live: String::new(),
             activity: Vec::new(),
             approval: None,
+            auth_prompt: None,
             busy: false,
             history: Vec::new(),
         }
+    }
+
+    pub fn show_browser_login(&mut self, auth_url: String) {
+        self.auth_prompt = Some(AuthPrompt::BrowserLogin { auth_url });
+    }
+
+    pub fn close_auth_prompt(&mut self) {
+        self.auth_prompt = None;
     }
 
     /// Shows a resumed conversation, so it reads as it did when it happened.
@@ -172,6 +212,10 @@ impl App {
             return None;
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if self.auth_prompt.is_some() {
+            return self.on_auth_key(key, ctrl);
+        }
+
         match key.code {
             // Ctrl-C stops the current turn, else clears the input, else quits.
             KeyCode::Char('c') if ctrl => {
@@ -250,8 +294,82 @@ impl App {
 
     /// Handles text pasted into the terminal (bracketed paste), line breaks included.
     pub fn on_paste(&mut self, text: &str) {
-        if self.approval.is_none() {
+        if let Some(AuthPrompt::PasteKey { input, .. }) = &mut self.auth_prompt {
+            let single_line: String = text.chars().filter(|c| *c != '\r' && *c != '\n').collect();
+            input.insert_str(&single_line);
+            return;
+        }
+        if self.approval.is_none() && self.auth_prompt.is_none() {
             self.input.insert_str(text);
+        }
+    }
+
+    fn on_auth_key(&mut self, key: KeyEvent, ctrl: bool) -> Option<Action> {
+        let cancel = key.code == KeyCode::Esc || (ctrl && key.code == KeyCode::Char('c'));
+        match &mut self.auth_prompt {
+            Some(AuthPrompt::BrowserLogin { .. }) => {
+                if cancel {
+                    self.auth_prompt = None;
+                    self.notice("Login cancelled.");
+                    return Some(Action::CancelLogin);
+                }
+                None
+            }
+            Some(AuthPrompt::PasteKey { provider, input }) => {
+                if cancel {
+                    let _ = input.take();
+                    self.auth_prompt = None;
+                    self.notice("Cancelled.");
+                    return None;
+                }
+                match key.code {
+                    KeyCode::Enter => {
+                        let raw = input.take();
+                        let provider = provider.take();
+                        self.auth_prompt = None;
+                        let trimmed = raw.trim().to_owned();
+                        if trimmed.is_empty() {
+                            self.notice("API key cannot be empty.");
+                            None
+                        } else {
+                            Some(Action::SaveApiKey {
+                                provider,
+                                key: SecretString::new(trimmed),
+                            })
+                        }
+                    }
+                    KeyCode::Char(c) if !ctrl => {
+                        input.insert(c);
+                        None
+                    }
+                    KeyCode::Backspace => {
+                        input.backspace();
+                        None
+                    }
+                    KeyCode::Delete => {
+                        input.delete();
+                        None
+                    }
+                    KeyCode::Left => {
+                        input.left();
+                        None
+                    }
+                    KeyCode::Right => {
+                        input.right();
+                        None
+                    }
+                    KeyCode::Home => {
+                        input.home();
+                        None
+                    }
+                    KeyCode::End => {
+                        input.end();
+                        None
+                    }
+                    _ => None,
+                }
+            }
+            None => None,
         }
     }
 
@@ -262,15 +380,73 @@ impl App {
         Some(Action::Cancel)
     }
 
-    /// Sends the input as a message, unless it is empty or a turn is already running.
+    /// Sends the input as a message or handles local slash commands, unless busy or empty.
     fn submit(&mut self) -> Option<Action> {
         if self.busy || self.input.text().trim().is_empty() {
             return None;
         }
         let text = self.input.take().trim().to_owned();
+        if let Some(action) = self.handle_slash_command(&text) {
+            return action;
+        }
+        if !self.authenticated {
+            self.history.push(HistoryCell::Error(
+                "No API key configured — run /login or /auth first.".into(),
+            ));
+            return None;
+        }
         self.history.push(HistoryCell::User(text.clone()));
         self.busy = true;
         Some(Action::Submit(text))
+    }
+
+    /// Handles `/login`, `/auth`, and `/logout` locally so secrets never reach the model or
+    /// the transcript. Returns `None` when `text` is a normal message to send.
+    fn handle_slash_command(&mut self, text: &str) -> Option<Option<Action>> {
+        let mut parts = text.split_whitespace();
+        let cmd = parts.next()?;
+        match cmd {
+            "/login" => {
+                if parts.next().is_some() {
+                    self.notice("Usage: /login");
+                    return Some(None);
+                }
+                Some(Some(Action::StartLogin))
+            }
+            "/auth" => match (parts.next(), parts.next()) {
+                (None, _) => {
+                    self.auth_prompt = Some(AuthPrompt::PasteKey {
+                        provider: None,
+                        input: Input::default(),
+                    });
+                    Some(None)
+                }
+                (Some("status"), None) => Some(Some(Action::AuthStatus)),
+                (Some(provider), None) => {
+                    self.auth_prompt = Some(AuthPrompt::PasteKey {
+                        provider: Some(provider.to_owned()),
+                        input: Input::default(),
+                    });
+                    Some(None)
+                }
+                (Some(_), Some(_)) => {
+                    self.notice(
+                        "Use /auth or /auth <provider> and paste your key in the masked prompt.",
+                    );
+                    Some(None)
+                }
+            },
+            "/logout" => match (parts.next(), parts.next()) {
+                (provider, None) => Some(Some(Action::Logout {
+                    provider: provider.map(str::to_owned),
+                })),
+                (_, Some(_)) => {
+                    self.notice("Usage: /logout [provider]");
+                    Some(None)
+                }
+            },
+            _ => None,
+        }
     }
 
     /// Moves the streamed reply so far into the scrollback.
@@ -496,5 +672,66 @@ mod tests {
             app.on_key(press(KeyCode::Enter)),
             Some(Action::Submit("line one\nline two\nthree".into()))
         );
+    }
+
+    #[test]
+    fn slash_login_auth_and_logout_do_not_enter_history() {
+        let mut app = App::new("m");
+        type_text(&mut app, "/login");
+        assert_eq!(app.on_key(press(KeyCode::Enter)), Some(Action::StartLogin));
+        assert!(!app.busy);
+        assert!(app.take_history().is_empty());
+
+        type_text(&mut app, "/auth status");
+        assert_eq!(app.on_key(press(KeyCode::Enter)), Some(Action::AuthStatus));
+        assert!(app.take_history().is_empty());
+
+        type_text(&mut app, "/logout openrouter");
+        assert_eq!(
+            app.on_key(press(KeyCode::Enter)),
+            Some(Action::Logout {
+                provider: Some("openrouter".into())
+            })
+        );
+        assert!(app.take_history().is_empty());
+    }
+
+    #[test]
+    fn slash_auth_masked_prompt_collects_key_without_recording_history() {
+        let mut app = App::new("m");
+        type_text(&mut app, "/auth anthropic");
+        assert_eq!(app.on_key(press(KeyCode::Enter)), None);
+        assert!(matches!(
+            app.auth_prompt,
+            Some(AuthPrompt::PasteKey {
+                provider: Some(ref p),
+                ..
+            }) if p == "anthropic"
+        ));
+
+        app.on_paste("sk-ant-secret\n");
+        let action = app.on_key(press(KeyCode::Enter));
+        assert_eq!(
+            action,
+            Some(Action::SaveApiKey {
+                provider: Some("anthropic".into()),
+                key: SecretString::new("sk-ant-secret"),
+            })
+        );
+        assert!(app.auth_prompt.is_none());
+        assert!(app.take_history().is_empty());
+    }
+
+    #[test]
+    fn unauthenticated_submit_is_rejected_without_starting_turn() {
+        let mut app = App::new("m");
+        app.authenticated = false;
+        type_text(&mut app, "hello");
+        assert_eq!(app.on_key(press(KeyCode::Enter)), None);
+        assert!(!app.busy);
+        assert!(matches!(
+            app.take_history().as_slice(),
+            [HistoryCell::Error(_)]
+        ));
     }
 }

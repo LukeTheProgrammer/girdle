@@ -16,7 +16,7 @@ use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Padding, Paragraph, Wrap};
 
-use crate::app::{App, ToolState};
+use crate::app::{App, AuthPrompt, ToolState};
 use crate::input::InputLayout;
 use crate::text::sanitize;
 
@@ -42,7 +42,9 @@ pub fn draw(frame: &mut Frame, app: &App) {
             .spacing(1)
             .areas(main);
 
-    if app.approval.is_some() {
+    if app.auth_prompt.is_some() {
+        draw_auth(frame, app, live);
+    } else if app.approval.is_some() {
         draw_approval(frame, app, live);
     } else {
         draw_live(frame, app, live);
@@ -57,6 +59,8 @@ fn draw_live(frame: &mut Frame, app: &App, area: Rect) {
         Paragraph::new(sanitize(&app.live))
     } else if app.busy {
         Paragraph::new("Working…".dim().italic())
+    } else if !app.authenticated {
+        Paragraph::new("No API key yet: type /login (OpenRouter, in the browser) or /auth.".dim())
     } else {
         Paragraph::new("Type a message and press Enter. Ctrl-C quits.".dim())
     }
@@ -89,6 +93,52 @@ fn draw_approval(frame: &mut Frame, app: &App, area: Rect) {
             " deny".into(),
         ]),
     ];
+    frame.render_widget(
+        Paragraph::new(text).wrap(Wrap { trim: false }).block(block),
+        area,
+    );
+}
+
+/// The `/login` and `/auth` prompts. A pasted key is shown only as dots.
+fn draw_auth(frame: &mut Frame, app: &App, area: Rect) {
+    let Some(prompt) = &app.auth_prompt else {
+        return;
+    };
+    let (title, text) = match prompt {
+        AuthPrompt::BrowserLogin { auth_url } => (
+            " Log in to OpenRouter ",
+            vec![
+                Line::from("Finish the login in your browser. If it did not open, visit:"),
+                Line::from(sanitize(auth_url)).cyan(),
+                Line::default(),
+                Line::from("Waiting for the browser… Esc cancels.").dim(),
+            ],
+        ),
+        AuthPrompt::PasteKey { provider, input } => {
+            let label = provider.as_deref().unwrap_or("API");
+            let typed = input.text().chars().count();
+            let dots = if typed == 0 {
+                Span::from("(nothing yet)").dim()
+            } else {
+                // Show the length only up to a point; the key itself is never drawn.
+                Span::from("•".repeat(typed.min(40))).bold()
+            };
+            (
+                " Add an API key ",
+                vec![
+                    Line::from(format!("Paste your {label} key. It is hidden as you type.")),
+                    Line::from(vec!["› ".cyan().bold(), dots]),
+                    Line::default(),
+                    Line::from("Enter saves it to the OS keyring · Esc cancels").dim(),
+                ],
+            )
+        }
+    };
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().cyan())
+        .title(title.bold())
+        .padding(Padding::horizontal(1));
     frame.render_widget(
         Paragraph::new(text).wrap(Wrap { trim: false }).block(block),
         area,
@@ -129,7 +179,12 @@ fn draw_sidebar(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 fn draw_input(frame: &mut Frame, app: &App, layout: &InputLayout, area: Rect) {
-    let status = if app.approval.is_some() {
+    let status = if let Some(prompt) = &app.auth_prompt {
+        match prompt {
+            AuthPrompt::BrowserLogin { .. } => " waiting for login · Esc cancels ".cyan(),
+            AuthPrompt::PasteKey { .. } => " Enter saves · Esc cancels ".cyan(),
+        }
+    } else if app.approval.is_some() {
         " y allow · n deny · Ctrl-C cancel ".yellow()
     } else if app.busy {
         " working · Esc cancels ".cyan()
@@ -169,8 +224,8 @@ fn draw_input(frame: &mut Frame, app: &App, layout: &InputLayout, area: Rect) {
         .collect();
     frame.render_widget(Paragraph::new(lines).block(block), area);
 
-    // Show the terminal cursor in the input box unless a question is open.
-    if app.approval.is_none() {
+    // Show the terminal cursor in the input box unless a question or prompt is open.
+    if app.approval.is_none() && app.auth_prompt.is_none() {
         let x = inner.x + 2 + cursor_col as u16;
         let y = inner.y + (cursor_row - first) as u16;
         frame.set_cursor_position(Position::new(x.min(inner.right().saturating_sub(1)), y));
@@ -239,6 +294,26 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("\n"),
         );
+        insta::assert_snapshot!(render(&app));
+    }
+
+    #[test]
+    fn pasted_key_is_masked() {
+        let mut app = App::new("claude-opus-5-5");
+        app.auth_prompt = Some(AuthPrompt::PasteKey {
+            provider: Some("openrouter".into()),
+            input: crate::input::Input::default(),
+        });
+        app.on_paste("sk-or-v1-very-secret");
+        let screen = render(&app);
+        assert!(!screen.contains("secret"));
+        insta::assert_snapshot!(screen);
+    }
+
+    #[test]
+    fn browser_login_shows_the_url() {
+        let mut app = App::new("claude-opus-5-5");
+        app.show_browser_login("https://openrouter.ai/auth?callback_url=x".into());
         insta::assert_snapshot!(render(&app));
     }
 

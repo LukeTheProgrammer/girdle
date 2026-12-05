@@ -3,7 +3,7 @@ use schemars::{JsonSchema, Schema};
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::str_field;
+use super::{check_sensitive_path, str_field};
 use crate::tool::{Tool, ToolError, ToolOutput, schema_for};
 
 /// Replaces one exact piece of text in a file.
@@ -49,6 +49,7 @@ impl Tool for Edit {
         if input.old_text.is_empty() {
             return Err(ToolError::InvalidInput("old_text must not be empty".into()));
         }
+        check_sensitive_path(&input.path, None)?;
 
         let text = tokio::fs::read_to_string(&input.path)
             .await

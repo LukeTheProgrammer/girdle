@@ -50,6 +50,12 @@ pub trait Tool: Send + Sync {
         false
     }
 
+    /// Whether a specific call with `input` requires user approval before running.
+    fn needs_approval_for(&self, input: &Value) -> bool {
+        let _ = input;
+        self.needs_approval()
+    }
+
     /// A one-line description of what a call with this input will do, shown when asking the
     /// user for approval and in the activity log.
     fn summarize(&self, input: &Value) -> String {

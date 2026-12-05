@@ -1,0 +1,17 @@
+---
+source: tui/src/ui.rs
+assertion_line: 307
+expression: screen
+---
+"╭ Add an API key ───────────────────────────╮ │ Tools                           "
+"│ Paste your openrouter key. It is hidden   │ │                                 "
+"│ as you type.                              │ │                                 "
+"│ › ••••••••••••••••••••                    │ │                                 "
+"│                                           │ │                                 "
+"│ Enter saves it to the OS keyring · Esc    │ │                                 "
+"│ cancels                                   │ │                                 "
+"│                                           │ │                                 "
+"╰───────────────────────────────────────────╯ │                                 "
+"╭ girdle · claude-opus-5-5 ────────────────────────────────────────────────────╮"
+"│ ›                                                                            │"
+"╰─────────────────────────────────────────────────── Enter saves · Esc cancels ╯"

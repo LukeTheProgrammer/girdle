@@ -9,9 +9,12 @@
 
 pub mod agent;
 pub mod anthropic;
+pub mod credentials;
 pub mod event;
+pub mod oauth;
 pub mod openai;
 pub mod provider;
+pub mod secret;
 pub mod session;
 mod sse;
 pub mod tool;
@@ -19,6 +22,8 @@ pub mod tools;
 pub mod transcript;
 
 pub use agent::{AgentConfig, AgentHandle, Conversation, spawn_agent};
+pub use credentials::{CredentialStore, SavedTo, SecretSource, StoreError};
 pub use event::{AgentEvent, ToolCallId, UserCommand};
-pub use provider::{Provider, ProviderError};
+pub use provider::{Provider, ProviderError, ResolvedProvider};
+pub use secret::SecretString;
 pub use tool::{Tool, ToolError, ToolOutput, schema_for};
