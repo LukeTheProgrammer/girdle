@@ -1,0 +1,15 @@
+---
+source: tui/src/picker.rs
+assertion_line: 683
+expression: render(&picker())
+---
+"╭ Choose a model ──────────────────────────────────────────────────────────────╮"
+"│ Platforms         │ groq · filter: (type to search)                          │"
+"│   openrouter    2 │   llama-a                                                │"
+"│ › groq          3 │ › llama-b  (in use)                                      │"
+"│   gemini     +key │   qwen-c                                                 │"
+"│   ollama        – │                                                          │"
+"│                   │                                                          │"
+"│                   │                                                          │"
+"│                   │                                                          │"
+"╰───────── ↑↓ model · ← platforms · type to filter · Enter choose · Esc cancel ╯"

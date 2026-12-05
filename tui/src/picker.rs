@@ -1,72 +1,71 @@
-//! The model picker: every model of every provider Girdle knows, in one list to choose from
-//! with the arrow keys. `/model` opens it in the TUI and `girdle model` on the command line.
+//! The model picker: platforms (providers) on the left, the chosen platform's models on the
+//! right. `/model` opens it in the TUI and `girdle model` on the command line.
 //!
-//! Providers without a key are listed too, so choosing one asks for its key.
+//! ```text
+//! ╭ Choose a model ──────────────────────────────────────────────╮
+//! │ Platforms        │ openrouter · filter: (type to search)      │
+//! │ › openrouter  12 │ › nvidia/nemotron-3-ultra…  1000k, free   │
+//! │   groq     +key  │   recursive/flint-v1.1:free  262k, free   │
+//! │   ollama      –  │                                           │
+//! ╰──────────────────── ←→ switch pane · ↑↓ move · Enter choose ─╯
+//! ```
+//!
+//! ← and → move between the panes. Platforms without a key are listed too, so choosing one
+//! asks for its key.
 
 use std::time::Duration;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use girdle_core::credentials::normalize_provider;
-use girdle_core::provider::{KNOWN_PROVIDERS, KnownProvider, list_models};
+use girdle_core::provider::{KNOWN_PROVIDERS, KnownProvider, ModelInfo, list_models};
 use girdle_core::{CredentialStore, Provider, ProviderError, ResolvedProvider, Settings};
 use ratatui::Frame;
-use ratatui::layout::Rect;
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Padding, Paragraph};
+use ratatui::widgets::{Block, BorderType, Borders, Padding, Paragraph, Wrap};
 
 use crate::text::sanitize;
 
-/// How long to wait for one provider's model list.
+/// How long to wait for one platform's model list.
 const LIST_TIMEOUT: Duration = Duration::from_secs(10);
 /// Rows moved by Page Up and Page Down.
 const PAGE: usize = 10;
-/// Width of the provider column.
-const PROVIDER_WIDTH: usize = 11;
+/// Width of the platform pane, its right border included.
+const PLATFORMS_WIDTH: u16 = 20;
 
-/// One line of the picker.
+/// One model a platform serves.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Row {
-    /// A model that can be used now.
-    Model {
-        provider: String,
-        model: String,
-        detail: String,
-    },
-    /// A provider with no key yet. Choosing it asks for one.
-    AddKey { provider: String, hint: String },
-    /// A provider that cannot be used now, and why. Not selectable.
-    Unavailable { provider: String, reason: String },
+pub struct ModelRow {
+    pub id: String,
+    /// Context size and price, for display.
+    pub detail: String,
 }
 
-impl Row {
-    fn provider(&self) -> &str {
-        match self {
-            Row::Model { provider, .. }
-            | Row::AddKey { provider, .. }
-            | Row::Unavailable { provider, .. } => provider,
-        }
-    }
+/// Whether a platform can be used now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Status {
+    /// Usable, with these models.
+    Ready(Vec<ModelRow>),
+    /// No key yet. Choosing the platform asks for one; `hint` says where to get it.
+    NeedsKey { hint: String },
+    /// Cannot be used now, and why.
+    Unavailable { reason: String },
+}
 
-    fn selectable(&self) -> bool {
-        !matches!(self, Row::Unavailable { .. })
-    }
+/// One entry of the platform pane.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Platform {
+    pub name: String,
+    pub status: Status,
+}
 
-    fn matches(&self, filter: &str) -> bool {
-        if filter.is_empty() {
-            return true;
+impl Platform {
+    fn models(&self) -> &[ModelRow] {
+        match &self.status {
+            Status::Ready(models) => models,
+            _ => &[],
         }
-        let filter = filter.to_ascii_lowercase();
-        let text = match self {
-            Row::Model {
-                provider, model, ..
-            } => format!("{provider} {model}"),
-            Row::AddKey { provider, hint } => format!("{provider} {hint}"),
-            Row::Unavailable { provider, reason } => format!("{provider} {reason}"),
-        };
-        filter
-            .split_whitespace()
-            .all(|word| text.to_ascii_lowercase().contains(word))
     }
 }
 
@@ -78,89 +77,115 @@ pub enum Outcome {
     Cancel,
 }
 
+/// Which pane the arrow keys move in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Focus {
+    Platforms,
+    Models,
+}
+
 /// The picker's state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Picker {
-    rows: Vec<Row>,
+    platforms: Vec<Platform>,
     /// True until the model lists arrive.
     pub loading: bool,
+    focus: Focus,
+    /// Index of the highlighted platform.
+    platform: usize,
+    /// Index of the highlighted model in the platform's filtered list.
+    model: usize,
+    /// Filters the model pane.
     filter: String,
-    /// Index into `rows` of the highlighted row.
-    selected: Option<usize>,
-    /// The provider and model in use, marked in the list.
+    /// The provider and model in use, marked in the lists.
     current: (Option<String>, String),
 }
 
 impl Picker {
-    /// An empty picker waiting for [`Picker::set_rows`].
+    /// An empty picker waiting for [`Picker::set_platforms`].
     pub fn loading(current_provider: Option<String>, current_model: impl Into<String>) -> Self {
         Picker {
-            rows: Vec::new(),
+            platforms: Vec::new(),
             loading: true,
+            focus: Focus::Platforms,
+            platform: 0,
+            model: 0,
             filter: String::new(),
-            selected: None,
             current: (current_provider, current_model.into()),
         }
     }
 
-    /// Fills the list and highlights the model in use, or else the first choice.
-    pub fn set_rows(&mut self, rows: Vec<Row>) {
-        self.rows = rows;
+    /// Fills the lists. Starts on the model in use, in the model pane; otherwise on the
+    /// first usable platform, in the platform pane.
+    pub fn set_platforms(&mut self, platforms: Vec<Platform>) {
+        self.platforms = platforms;
         self.loading = false;
-        let (provider, model) = &self.current;
-        self.selected = self
-            .rows
-            .iter()
-            .position(|row| {
-                matches!(row, Row::Model { provider: p, model: m, .. }
-                    if m == model && provider.as_deref().is_none_or(|current| current == p))
-            })
-            .or_else(|| {
-                self.visible()
-                    .into_iter()
-                    .find(|&i| self.rows[i].selectable())
-            });
+        self.filter.clear();
+        let (provider, model) = self.current.clone();
+        let in_use = self.platforms.iter().enumerate().find_map(|(p, platform)| {
+            if provider
+                .as_deref()
+                .is_some_and(|name| name != platform.name)
+            {
+                return None;
+            }
+            let m = platform.models().iter().position(|row| row.id == model)?;
+            Some((p, m))
+        });
+        match in_use {
+            Some((p, m)) => {
+                self.platform = p;
+                self.model = m;
+                self.focus = Focus::Models;
+            }
+            None => {
+                self.platform = self
+                    .platforms
+                    .iter()
+                    .position(|p| matches!(p.status, Status::Ready(_)))
+                    .unwrap_or(0);
+                self.model = 0;
+                self.focus = Focus::Platforms;
+            }
+        }
     }
 
-    /// Indices of the rows that match the filter.
-    fn visible(&self) -> Vec<usize> {
-        (0..self.rows.len())
-            .filter(|&i| self.rows[i].matches(&self.filter))
+    fn selected_platform(&self) -> Option<&Platform> {
+        self.platforms.get(self.platform)
+    }
+
+    /// The highlighted platform's models that match the filter.
+    fn visible_models(&self) -> Vec<&ModelRow> {
+        let words: Vec<String> = self
+            .filter
+            .to_ascii_lowercase()
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect();
+        self.selected_platform()
+            .map(Platform::models)
+            .unwrap_or_default()
+            .iter()
+            .filter(|row| {
+                let id = row.id.to_ascii_lowercase();
+                words.iter().all(|word| id.contains(word))
+            })
             .collect()
     }
 
-    /// Moves the highlight by `steps` selectable rows; negative is up.
-    fn step(&mut self, steps: isize) {
-        let choices: Vec<usize> = self
-            .visible()
-            .into_iter()
-            .filter(|&i| self.rows[i].selectable())
-            .collect();
-        if choices.is_empty() {
-            self.selected = None;
-            return;
+    fn move_platform(&mut self, steps: isize) {
+        let last = self.platforms.len().saturating_sub(1);
+        let to = self.platform.saturating_add_signed(steps).min(last);
+        if to != self.platform {
+            self.platform = to;
+            self.model = 0;
+            self.filter.clear();
         }
-        let at = self
-            .selected
-            .and_then(|sel| choices.iter().position(|&i| i == sel))
-            .unwrap_or(0);
-        let to = at
-            .saturating_add_signed(steps)
-            .min(choices.len().saturating_sub(1));
-        self.selected = Some(choices[to]);
     }
 
-    /// Keeps the highlight on a row that matches the filter.
-    fn refilter(&mut self) {
-        let still_visible = self
-            .selected
-            .is_some_and(|sel| self.rows[sel].matches(&self.filter));
-        if !still_visible {
-            self.selected = self
-                .visible()
-                .into_iter()
-                .find(|&i| self.rows[i].selectable());
-        }
+    fn move_model(&mut self, steps: isize) {
+        let last = self.visible_models().len().saturating_sub(1);
+        self.model = self.model.saturating_add_signed(steps).min(last);
     }
 
     /// Handles a key. Returns the outcome once the user chooses or cancels.
@@ -172,33 +197,69 @@ impl Picker {
         match key.code {
             KeyCode::Esc => return Some(Outcome::Cancel),
             KeyCode::Char('c') if ctrl => return Some(Outcome::Cancel),
-            KeyCode::Up => self.step(-1),
-            KeyCode::Down => self.step(1),
-            KeyCode::PageUp => self.step(-(PAGE as isize)),
-            KeyCode::PageDown => self.step(PAGE as isize),
-            KeyCode::Home => self.step(isize::MIN / 2),
-            KeyCode::End => self.step(isize::MAX / 2),
+            _ => {}
+        }
+        if self.loading {
+            return None;
+        }
+        match self.focus {
+            Focus::Platforms => self.on_platform_key(key, ctrl),
+            Focus::Models => self.on_model_key(key, ctrl),
+        }
+    }
+
+    fn on_platform_key(&mut self, key: KeyEvent, ctrl: bool) -> Option<Outcome> {
+        match key.code {
+            KeyCode::Up => self.move_platform(-1),
+            KeyCode::Down => self.move_platform(1),
+            KeyCode::PageUp | KeyCode::Home => self.move_platform(isize::MIN / 2),
+            KeyCode::PageDown | KeyCode::End => self.move_platform(isize::MAX / 2),
+            KeyCode::Right | KeyCode::Enter | KeyCode::Tab => {
+                let platform = self.selected_platform()?;
+                match &platform.status {
+                    Status::Ready(models) if !models.is_empty() => self.focus = Focus::Models,
+                    Status::NeedsKey { .. } => {
+                        return Some(Outcome::AddKey {
+                            provider: platform.name.clone(),
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            // Typing searches the platform's models.
+            KeyCode::Char(c) if !ctrl => {
+                if matches!(self.selected_platform()?.status, Status::Ready(_)) {
+                    self.focus = Focus::Models;
+                    self.filter.push(c);
+                    self.model = 0;
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+
+    fn on_model_key(&mut self, key: KeyEvent, ctrl: bool) -> Option<Outcome> {
+        match key.code {
+            KeyCode::Left | KeyCode::BackTab => self.focus = Focus::Platforms,
+            KeyCode::Up => self.move_model(-1),
+            KeyCode::Down => self.move_model(1),
+            KeyCode::PageUp => self.move_model(-(PAGE as isize)),
+            KeyCode::PageDown => self.move_model(PAGE as isize),
+            KeyCode::Home => self.move_model(isize::MIN / 2),
+            KeyCode::End => self.move_model(isize::MAX / 2),
             KeyCode::Enter => {
-                return match self.selected.map(|i| &self.rows[i]) {
-                    Some(Row::Model {
-                        provider, model, ..
-                    }) => Some(Outcome::Use {
-                        provider: provider.clone(),
-                        model: model.clone(),
-                    }),
-                    Some(Row::AddKey { provider, .. }) => Some(Outcome::AddKey {
-                        provider: provider.clone(),
-                    }),
-                    _ => None,
-                };
+                let model = self.visible_models().get(self.model)?.id.clone();
+                let provider = self.selected_platform()?.name.clone();
+                return Some(Outcome::Use { provider, model });
             }
             KeyCode::Backspace => {
                 self.filter.pop();
-                self.refilter();
+                self.model = 0;
             }
             KeyCode::Char(c) if !ctrl => {
                 self.filter.push(c);
-                self.refilter();
+                self.model = 0;
             }
             _ => {}
         }
@@ -207,95 +268,175 @@ impl Picker {
 
     /// Rows the picker would like, borders included.
     pub fn wanted_height(&self) -> u16 {
-        u16::try_from(self.rows.len().max(1) + 3).unwrap_or(u16::MAX)
+        let longest = self
+            .platforms
+            .iter()
+            .map(|p| p.models().len())
+            .max()
+            .unwrap_or(0)
+            .max(self.platforms.len())
+            .max(3);
+        u16::try_from(longest + 3).unwrap_or(u16::MAX)
     }
 
     /// Draws the picker into `area`.
     pub fn render(&self, frame: &mut Frame, area: Rect) {
+        let hint = match self.focus {
+            Focus::Platforms => " ↑↓ platform · → models · Enter choose · Esc cancel ",
+            Focus::Models => {
+                " ↑↓ model · ← platforms · type to filter · Enter choose · Esc cancel "
+            }
+        };
         let block = Block::bordered()
             .border_type(BorderType::Rounded)
             .border_style(Style::new().cyan())
             .title(" Choose a model ".bold())
-            .title_bottom(
-                Line::from(" ↑↓ move · type to filter · Enter choose · Esc cancel ".dim())
-                    .right_aligned(),
-            )
-            .padding(Padding::horizontal(1));
+            .title_bottom(Line::from(hint.dim()).right_aligned());
         let inner = block.inner(area);
         frame.render_widget(block, area);
         if inner.height == 0 {
             return;
         }
-
-        let filter_line = if self.filter.is_empty() {
-            Line::from("Filter: (type to search)".dim())
-        } else {
-            Line::from(vec![
-                "Filter: ".dim(),
-                Span::from(sanitize(&self.filter)).bold(),
-            ])
-        };
-        let list_height = inner.height.saturating_sub(1) as usize;
-        let mut lines = vec![filter_line];
-
         if self.loading {
-            lines.push(Line::from("Loading model lists…".dim().italic()));
-        } else {
-            let visible = self.visible();
-            if visible.is_empty() {
-                lines.push(Line::from("Nothing matches the filter.".dim()));
+            frame.render_widget(
+                Paragraph::new(" Loading model lists…".dim().italic()),
+                inner,
+            );
+            return;
+        }
+
+        let [left, right] =
+            Layout::horizontal([Constraint::Length(PLATFORMS_WIDTH), Constraint::Min(10)])
+                .areas(inner);
+        self.render_platforms(frame, left);
+        self.render_models(frame, right);
+    }
+
+    fn render_platforms(&self, frame: &mut Frame, area: Rect) {
+        let focused = self.focus == Focus::Platforms;
+        let block = Block::new()
+            .borders(Borders::RIGHT)
+            .border_style(Style::new().dark_gray())
+            .padding(Padding::horizontal(1));
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+
+        let mut lines = vec![Line::from(heading("Platforms", focused))];
+        let width = inner.width as usize;
+        for (index, platform) in self.platforms.iter().enumerate() {
+            let (badge, badge_style) = match &platform.status {
+                Status::Ready(models) => (models.len().to_string(), Style::new().green()),
+                Status::NeedsKey { .. } => ("+key".to_owned(), Style::new().yellow()),
+                Status::Unavailable { .. } => ("–".to_owned(), Style::new().dark_gray()),
+            };
+            let highlighted = index == self.platform;
+            let pointer = if highlighted { "› " } else { "  " };
+            let name_width = width.saturating_sub(2 + badge.chars().count() + 1);
+            let name = format!("{:<name_width$}", platform.name);
+            let mut line = Line::from(vec![
+                Span::from(pointer).cyan().bold(),
+                Span::from(name),
+                Span::from(" "),
+                Span::styled(badge, badge_style),
+            ]);
+            if highlighted {
+                line = line.style(highlight(focused));
             }
-            // Scroll so the highlighted row is in view.
-            let at = self
-                .selected
-                .and_then(|sel| visible.iter().position(|&i| i == sel))
-                .unwrap_or(0);
-            let first = (at + 1).saturating_sub(list_height);
-            for &i in visible.iter().skip(first).take(list_height) {
-                lines.push(self.row_line(i));
-            }
+            lines.push(line);
         }
         frame.render_widget(Paragraph::new(lines), inner);
     }
 
-    fn row_line(&self, index: usize) -> Line<'static> {
-        let row = &self.rows[index];
-        let highlighted = self.selected == Some(index);
-        let pointer = if highlighted { "› " } else { "  " };
-        let provider = format!("{:<PROVIDER_WIDTH$}", row.provider());
-        let mut spans = vec![
-            Span::from(pointer).cyan().bold(),
-            Span::from(provider).dim(),
-        ];
-        match row {
-            Row::Model { model, detail, .. } => {
+    fn render_models(&self, frame: &mut Frame, area: Rect) {
+        let area = Rect {
+            x: area.x + 1,
+            width: area.width.saturating_sub(1),
+            ..area
+        };
+        let focused = self.focus == Focus::Models;
+        let Some(platform) = self.selected_platform() else {
+            return;
+        };
+
+        let mut title = vec![heading(&platform.name, focused)];
+        if matches!(platform.status, Status::Ready(_)) {
+            title.push(" · ".dim());
+            if self.filter.is_empty() {
+                title.push("filter: (type to search)".dim());
+            } else {
+                title.push("filter: ".dim());
+                title.push(Span::from(sanitize(&self.filter)).bold());
+            }
+        }
+        let mut lines = vec![Line::from(title)];
+        let list_height = area.height.saturating_sub(1) as usize;
+
+        match &platform.status {
+            Status::Ready(_) => {
+                let models = self.visible_models();
+                if models.is_empty() {
+                    lines.push(Line::from("Nothing matches the filter.".dim()));
+                }
+                // Scroll so the highlighted model is in view.
+                let first = (self.model + 1).saturating_sub(list_height);
                 let (current_provider, current_model) = &self.current;
-                let is_current = model == current_model
-                    && current_provider
-                        .as_deref()
-                        .is_none_or(|p| p == row.provider());
-                spans.push(Span::from(sanitize(model)));
-                if !detail.is_empty() {
-                    spans.push(Span::from(format!("  {}", sanitize(detail))).dim());
-                }
-                if is_current {
-                    spans.push(Span::from("  (in use)").green());
+                let in_use_here = current_provider
+                    .as_deref()
+                    .is_none_or(|name| name == platform.name);
+                for (index, row) in models.iter().enumerate().skip(first).take(list_height) {
+                    let highlighted = index == self.model;
+                    let pointer = if highlighted { "› " } else { "  " };
+                    let mut spans = vec![
+                        Span::from(pointer).cyan().bold(),
+                        Span::from(sanitize(&row.id)),
+                    ];
+                    if !row.detail.is_empty() {
+                        spans.push(Span::from(format!("  {}", sanitize(&row.detail))).dim());
+                    }
+                    if in_use_here && &row.id == current_model {
+                        spans.push(Span::from("  (in use)").green());
+                    }
+                    let mut line = Line::from(spans);
+                    if highlighted && focused {
+                        line = line.style(highlight(true));
+                    }
+                    lines.push(line);
                 }
             }
-            Row::AddKey { hint, .. } => {
-                spans.push(Span::from("add a key: ").yellow());
-                spans.push(Span::from(sanitize(hint)).dim());
+            Status::NeedsKey { hint } => {
+                lines.push(Line::default());
+                lines.push(Line::from("No key yet.".yellow()));
+                lines.push(Line::from(format!("Get one: {}", sanitize(hint)).dim()));
+                lines.push(Line::default());
+                lines.push(Line::from(
+                    "Press Enter or → to paste it; it is saved in the OS keyring.",
+                ));
             }
-            Row::Unavailable { reason, .. } => {
-                spans.push(Span::from(sanitize(reason)).dim().italic());
+            Status::Unavailable { reason } => {
+                lines.push(Line::default());
+                lines.push(Line::from(sanitize(reason).dim().italic()));
             }
         }
-        let line = Line::from(spans);
-        if highlighted {
-            line.style(Style::new().bold().reversed())
-        } else {
-            line
-        }
+        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+    }
+}
+
+/// A pane's heading, brighter when the pane has the arrow keys.
+fn heading(text: &str, focused: bool) -> Span<'static> {
+    let span = Span::from(text.to_owned()).bold();
+    if focused {
+        span.cyan().underlined()
+    } else {
+        span.dim()
+    }
+}
+
+/// The style of the highlighted row; full strength only in the focused pane.
+fn highlight(focused: bool) -> Style {
+    if focused {
+        Style::new().bold().reversed()
+    } else {
+        Style::new().bold()
     }
 }
 
@@ -318,7 +459,7 @@ pub fn resolve_named(
     })
 }
 
-/// Each known provider, ready to list its models, or why it cannot be used.
+/// Each known platform, ready to list its models, or why it cannot be used.
 pub fn resolve_all(
     store: &CredentialStore,
     settings: &Settings,
@@ -332,78 +473,81 @@ pub fn resolve_all(
         .collect()
 }
 
-/// Fetches every provider's models at once and builds the picker's rows.
-pub async fn load_rows(
+/// Fetches every platform's models at once.
+pub async fn load_platforms(
     providers: Vec<(KnownProvider, Result<Provider, ProviderError>)>,
-) -> Vec<Row> {
+) -> Vec<Platform> {
     let tasks: Vec<_> = providers
         .into_iter()
         .map(|(known, resolved)| {
-            tokio::spawn(async move {
+            let task = tokio::spawn(async move {
                 match resolved {
                     Ok(provider) => {
                         match tokio::time::timeout(LIST_TIMEOUT, list_models(&provider)).await {
-                            Ok(Ok(models)) => model_rows(known, models),
-                            Ok(Err(err)) => vec![unavailable(known, &err.to_string())],
-                            Err(_) => vec![unavailable(known, "timed out listing models")],
+                            Ok(Ok(models)) => ready(known, models),
+                            Ok(Err(err)) => unavailable(known, &err.to_string()),
+                            Err(_) => unavailable(known, "timed out listing models"),
                         }
                     }
-                    Err(ProviderError::MissingKey(..)) => vec![Row::AddKey {
-                        provider: known.name.to_owned(),
+                    Err(ProviderError::MissingKey(..)) => Status::NeedsKey {
                         hint: known.get_started.to_owned(),
-                    }],
-                    Err(err) => vec![unavailable(known, &err.to_string())],
+                    },
+                    Err(err) => unavailable(known, &err.to_string()),
                 }
-            })
+            });
+            (known, task)
         })
         .collect();
 
-    let mut rows = Vec::new();
-    for task in tasks {
-        rows.extend(task.await.unwrap_or_default());
+    let mut platforms = Vec::new();
+    for (known, task) in tasks {
+        let status = task
+            .await
+            .unwrap_or_else(|_| unavailable(known, "could not list models"));
+        platforms.push(Platform {
+            name: known.name.to_owned(),
+            status,
+        });
     }
-    // Providers that need setting up go last, after everything usable.
-    rows.sort_by_key(|row| match row {
-        Row::Model { .. } => 0,
-        Row::AddKey { .. } => 1,
-        Row::Unavailable { .. } => 2,
-    });
-    rows
+    platforms
 }
 
-fn model_rows(known: KnownProvider, models: Vec<girdle_core::provider::ModelInfo>) -> Vec<Row> {
+fn ready(known: KnownProvider, models: Vec<ModelInfo>) -> Status {
     if models.is_empty() {
         let reason = if known.name == "ollama" {
-            "no models yet: run `ollama pull <model>`"
+            "No models yet: run `ollama pull <model>`."
         } else {
-            "no models available"
+            "No models available."
         };
-        return vec![unavailable(known, reason)];
+        return Status::Unavailable {
+            reason: reason.to_owned(),
+        };
     }
-    models
-        .into_iter()
-        .map(|model| {
-            let mut detail = Vec::new();
-            if let Some(tokens) = model.context_length {
-                detail.push(format!("{}k context", tokens / 1000));
-            }
-            if model.free {
-                detail.push("free".to_owned());
-            }
-            Row::Model {
-                provider: known.name.to_owned(),
-                model: model.id,
-                detail: detail.join(", "),
-            }
-        })
-        .collect()
+    Status::Ready(
+        models
+            .into_iter()
+            .map(|model| {
+                let mut detail = Vec::new();
+                if let Some(tokens) = model.context_length {
+                    detail.push(format!("{}k context", tokens / 1000));
+                }
+                if model.free {
+                    detail.push("free".to_owned());
+                }
+                ModelRow {
+                    id: model.id,
+                    detail: detail.join(", "),
+                }
+            })
+            .collect(),
+    )
 }
 
-fn unavailable(known: KnownProvider, error: &str) -> Row {
+fn unavailable(known: KnownProvider, error: &str) -> Status {
     let reason = if known.name == "ollama"
         && (error.contains("onnect") || error.contains("request failed"))
     {
-        format!("not running here ({})", known.get_started)
+        format!("Not running here. To use it: {}.", known.get_started)
     } else {
         // Keep the first line of long errors.
         error
@@ -411,13 +555,10 @@ fn unavailable(known: KnownProvider, error: &str) -> Row {
             .next()
             .unwrap_or(error)
             .chars()
-            .take(120)
+            .take(200)
             .collect()
     };
-    Row::Unavailable {
-        provider: known.name.to_owned(),
-        reason,
-    }
+    Status::Unavailable { reason }
 }
 
 #[cfg(test)]
@@ -426,27 +567,36 @@ mod tests {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
-    fn model(provider: &str, model: &str) -> Row {
-        Row::Model {
-            provider: provider.into(),
-            model: model.into(),
-            detail: String::new(),
+    fn ready(name: &str, ids: &[&str]) -> Platform {
+        Platform {
+            name: name.into(),
+            status: Status::Ready(
+                ids.iter()
+                    .map(|id| ModelRow {
+                        id: (*id).into(),
+                        detail: String::new(),
+                    })
+                    .collect(),
+            ),
         }
     }
 
     fn picker() -> Picker {
         let mut picker = Picker::loading(Some("groq".into()), "llama-b");
-        picker.set_rows(vec![
-            model("openrouter", "free-a:free"),
-            model("groq", "llama-a"),
-            model("groq", "llama-b"),
-            Row::AddKey {
-                provider: "gemini".into(),
-                hint: "free key".into(),
+        picker.set_platforms(vec![
+            ready("openrouter", &["free-a:free", "free-b:free"]),
+            ready("groq", &["llama-a", "llama-b", "qwen-c"]),
+            Platform {
+                name: "gemini".into(),
+                status: Status::NeedsKey {
+                    hint: "free key".into(),
+                },
             },
-            Row::Unavailable {
-                provider: "ollama".into(),
-                reason: "not running".into(),
+            Platform {
+                name: "ollama".into(),
+                status: Status::Unavailable {
+                    reason: "Not running here.".into(),
+                },
             },
         ]);
         picker
@@ -457,51 +607,87 @@ mod tests {
     }
 
     #[test]
-    fn starts_on_the_model_in_use_and_moves_over_selectable_rows() {
+    fn starts_on_the_model_in_use() {
+        let picker = picker();
+        assert_eq!(picker.focus, Focus::Models);
+        assert_eq!((picker.platform, picker.model), (1, 1));
+    }
+
+    #[test]
+    fn left_and_right_move_between_panes() {
         let mut picker = picker();
-        assert_eq!(picker.selected, Some(2));
+        picker.on_key(press(KeyCode::Left));
+        assert_eq!(picker.focus, Focus::Platforms);
+        picker.on_key(press(KeyCode::Up));
+        assert_eq!(picker.platform, 0);
+        picker.on_key(press(KeyCode::Right));
+        assert_eq!(picker.focus, Focus::Models);
         picker.on_key(press(KeyCode::Down));
-        assert_eq!(picker.selected, Some(3));
-        // The unavailable row is skipped and the end is sticky.
-        picker.on_key(press(KeyCode::Down));
-        assert_eq!(picker.selected, Some(3));
-        assert_eq!(
-            picker.on_key(press(KeyCode::Enter)),
-            Some(Outcome::AddKey {
-                provider: "gemini".into()
-            })
-        );
-        picker.on_key(press(KeyCode::Home));
         assert_eq!(
             picker.on_key(press(KeyCode::Enter)),
             Some(Outcome::Use {
                 provider: "openrouter".into(),
-                model: "free-a:free".into()
+                model: "free-b:free".into()
+            })
+        );
+    }
+
+    #[test]
+    fn a_platform_without_a_key_asks_for_one_and_an_unavailable_one_stays_put() {
+        let mut picker = picker();
+        picker.on_key(press(KeyCode::Left));
+        picker.on_key(press(KeyCode::End));
+        picker.on_key(press(KeyCode::Right));
+        assert_eq!(picker.focus, Focus::Platforms, "ollama is not running");
+        picker.on_key(press(KeyCode::Up));
+        assert_eq!(
+            picker.on_key(press(KeyCode::Right)),
+            Some(Outcome::AddKey {
+                provider: "gemini".into()
             })
         );
         assert_eq!(picker.on_key(press(KeyCode::Esc)), Some(Outcome::Cancel));
     }
 
     #[test]
-    fn typing_filters_the_list() {
+    fn typing_filters_the_models() {
         let mut picker = picker();
-        for c in "groq llama-a".chars() {
+        for c in "qwen".chars() {
             picker.on_key(press(KeyCode::Char(c)));
         }
-        assert_eq!(picker.visible(), vec![1]);
-        assert_eq!(picker.selected, Some(1));
-        picker.on_key(press(KeyCode::Backspace));
-        picker.on_key(press(KeyCode::Backspace));
-        assert_eq!(picker.visible(), vec![1, 2]);
+        let ids: Vec<_> = picker
+            .visible_models()
+            .iter()
+            .map(|m| m.id.clone())
+            .collect();
+        assert_eq!(ids, vec!["qwen-c"]);
+        assert_eq!(
+            picker.on_key(press(KeyCode::Enter)),
+            Some(Outcome::Use {
+                provider: "groq".into(),
+                model: "qwen-c".into()
+            })
+        );
     }
 
-    #[test]
-    fn renders_the_list() {
-        let picker = picker();
+    fn render(picker: &Picker) -> String {
         let mut terminal = Terminal::new(TestBackend::new(80, 10)).unwrap();
         terminal
             .draw(|frame| picker.render(frame, frame.area()))
             .unwrap();
-        insta::assert_snapshot!(terminal.backend().to_string());
+        terminal.backend().to_string()
+    }
+
+    #[test]
+    fn renders_platforms_and_models() {
+        insta::assert_snapshot!(render(&picker()));
+    }
+
+    #[test]
+    fn renders_a_platform_that_needs_a_key() {
+        let mut picker = picker();
+        picker.on_key(press(KeyCode::Left));
+        picker.on_key(press(KeyCode::Down));
+        insta::assert_snapshot!(render(&picker));
     }
 }

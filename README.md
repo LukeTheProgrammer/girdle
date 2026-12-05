@@ -196,14 +196,21 @@ export GIRDLE_MODEL=some-model
 
 ## Choosing a model
 
-`girdle model` (or `/model` inside Girdle) opens a list of every model you can use: the
-free OpenRouter models with tool calling, and the models Groq, Gemini, Cerebras, Ollama,
-Anthropic and OpenAI serve, fetched live from each one. Move with the arrow keys, type to
-filter (for example `groq llama`), and press Enter. The choice is saved as the default in
-`~/.girdle/settings.json`, and inside Girdle it takes effect at once, keeping the
-conversation. Providers without a key are listed too; choosing one asks for its key, then
-shows its models. So when one provider runs out, `/model` and a few keys move you to the
-next.
+`girdle model` (or `/model` inside Girdle) opens the model picker. Platforms are on the
+left, each with how many models it offers (`+key` if it needs a key, `–` if it is not
+available, such as Ollama when it is not running). The right pane lists the highlighted
+platform's models, fetched live: the free OpenRouter models with tool calling, and whatever
+Groq, Gemini, Cerebras, Ollama, Anthropic and OpenAI serve.
+
+- ↑/↓ move within a pane; → (or Enter) goes from a platform to its models, ← goes back.
+- Typing filters the models, for example `llama 70b`.
+- Enter on a model chooses it. The choice is saved as the default in
+  `~/.girdle/settings.json`, and inside Girdle it takes effect at once, keeping the
+  conversation.
+- Enter or → on a `+key` platform asks for its key, saves it, then shows its models.
+- Esc cancels.
+
+So when one platform runs out, `/model`, ← and a few keys move you to the next.
 
 ```sh
 girdle model                                   # choose from the list

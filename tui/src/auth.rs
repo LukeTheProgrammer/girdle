@@ -20,7 +20,7 @@ use tokio::task::JoinHandle;
 
 use crate::app::{Action, App};
 use crate::cli::AuthCommand;
-use crate::picker::{Picker, Row, load_rows, resolve_all, resolve_named};
+use crate::picker::{Picker, Platform, load_platforms, resolve_all, resolve_named};
 
 /// The result of a browser login, sent back to the event loop.
 pub type LoginResult = Result<SecretString, String>;
@@ -243,7 +243,7 @@ pub struct AuthController {
     login_results: mpsc::Sender<LoginResult>,
     /// The model lists being fetched for the picker.
     picker_task: Option<JoinHandle<()>>,
-    picker_results: mpsc::Sender<Vec<Row>>,
+    picker_results: mpsc::Sender<Vec<Platform>>,
 }
 
 impl AuthController {
@@ -253,7 +253,11 @@ impl AuthController {
         store: CredentialStore,
         settings: Settings,
         active: Option<&ResolvedProvider>,
-    ) -> (Self, mpsc::Receiver<LoginResult>, mpsc::Receiver<Vec<Row>>) {
+    ) -> (
+        Self,
+        mpsc::Receiver<LoginResult>,
+        mpsc::Receiver<Vec<Platform>>,
+    ) {
         let (login_tx, login_rx) = mpsc::channel(1);
         let (picker_tx, picker_rx) = mpsc::channel(1);
         let controller = AuthController {
@@ -486,16 +490,16 @@ impl AuthController {
         let providers = resolve_all(&self.store, &self.settings);
         let results = self.picker_results.clone();
         self.picker_task = Some(tokio::spawn(async move {
-            let rows = load_rows(providers).await;
-            let _ = results.send(rows).await;
+            let platforms = load_platforms(providers).await;
+            let _ = results.send(platforms).await;
         }));
     }
 
     /// Fills the open picker with the fetched rows.
-    pub fn finish_picker(&mut self, rows: Vec<Row>, app: &mut App) {
+    pub fn finish_picker(&mut self, platforms: Vec<Platform>, app: &mut App) {
         self.picker_task = None;
         if let Some(picker) = &mut app.picker {
-            picker.set_rows(rows);
+            picker.set_platforms(platforms);
         }
     }
 

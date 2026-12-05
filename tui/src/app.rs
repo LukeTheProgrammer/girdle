@@ -857,9 +857,11 @@ mod tests {
     fn picker_choice_becomes_an_action_and_add_key_asks_for_the_key() {
         let mut app = App::new("m");
         let mut picker = Picker::loading(None, "m");
-        picker.set_rows(vec![crate::picker::Row::AddKey {
-            provider: "groq".into(),
-            hint: "free key".into(),
+        picker.set_platforms(vec![crate::picker::Platform {
+            name: "groq".into(),
+            status: crate::picker::Status::NeedsKey {
+                hint: "free key".into(),
+            },
         }]);
         app.picker = Some(picker);
         assert_eq!(app.on_key(press(KeyCode::Enter)), None);

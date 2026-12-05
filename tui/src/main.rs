@@ -238,7 +238,7 @@ async fn run(
     mut agent: AgentHandle,
     mut auth: AuthController,
     mut login_results: mpsc::Receiver<LoginResult>,
-    mut picker_rows: mpsc::Receiver<Vec<picker::Row>>,
+    mut picker_rows: mpsc::Receiver<Vec<picker::Platform>>,
     inline: bool,
 ) -> std::io::Result<()> {
     let mut keys = spawn_key_reader();

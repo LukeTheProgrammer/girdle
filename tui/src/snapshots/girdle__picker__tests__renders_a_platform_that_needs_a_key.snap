@@ -1,0 +1,15 @@
+---
+source: tui/src/picker.rs
+assertion_line: 691
+expression: render(&picker)
+---
+"╭ Choose a model ──────────────────────────────────────────────────────────────╮"
+"│ Platforms         │ gemini                                                   │"
+"│   openrouter    2 │                                                          │"
+"│   groq          3 │ No key yet.                                              │"
+"│ › gemini     +key │ Get one: free key                                        │"
+"│   ollama        – │                                                          │"
+"│                   │ Press Enter or → to paste it; it is saved in the OS      │"
+"│                   │ keyring.                                                 │"
+"│                   │                                                          │"
+"╰────────────────────────── ↑↓ platform · → models · Enter choose · Esc cancel ╯"

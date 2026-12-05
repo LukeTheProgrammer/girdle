@@ -10,7 +10,7 @@ use ratatui::{TerminalOptions, Viewport};
 
 use crate::auth::read_masked;
 use crate::cli::ModelCommand;
-use crate::picker::{Outcome, Picker, load_rows, resolve_all};
+use crate::picker::{Outcome, Picker, load_platforms, resolve_all};
 
 /// The most rows the picker takes on the command line.
 const MAX_HEIGHT: u16 = 20;
@@ -79,9 +79,9 @@ async fn pick(mut settings: Settings) -> Result<(), String> {
         let (current_provider, current_model) = resolve_current(&store, &settings);
 
         eprintln!("Loading model lists…");
-        let rows = load_rows(resolve_all(&store, &settings)).await;
+        let platforms = load_platforms(resolve_all(&store, &settings)).await;
         let mut picker = Picker::loading(current_provider, current_model);
-        picker.set_rows(rows);
+        picker.set_platforms(platforms);
 
         match run_picker(picker).map_err(|err| format!("cannot use the terminal: {err}"))? {
             Outcome::Use { provider, model } => {
