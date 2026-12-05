@@ -26,6 +26,7 @@ use crate::anthropic::{
 };
 use crate::secret::SecretString;
 use crate::sse::SseDecoder;
+use crate::usage::RateSnapshot;
 
 /// Talks to an OpenAI-compatible chat-completions API.
 #[derive(Debug, Clone)]
@@ -98,11 +99,18 @@ impl Client {
 
         let status = response.status();
         if !status.is_success() {
+            let headers = response.headers().clone();
             let body = response.text().await.unwrap_or_default();
-            return Err(api_error_from_body(status, &body));
+            let err = api_error_from_body(status, &body);
+            return Err(if status.as_u16() == 429 {
+                crate::usage::rate_limited(err, Some(&headers), &body)
+            } else {
+                err
+            });
         }
 
         Ok(ChatStream {
+            rate: RateSnapshot::from_headers(response.headers()),
             response,
             decoder: SseDecoder::new(),
             translator: ChunkTranslator::new(),
@@ -260,6 +268,8 @@ fn error_from_value(error: &Value) -> ClientError {
 
 /// The events of one streamed reply, already translated into [`StreamEvent`]s.
 pub struct ChatStream {
+    /// Requests left, if the provider reported them with this reply.
+    pub rate: Option<RateSnapshot>,
     response: reqwest::Response,
     decoder: SseDecoder,
     translator: ChunkTranslator,
@@ -428,7 +438,13 @@ impl ChunkTranslator {
     fn push(&mut self, chunk: Chunk) -> Result<Vec<StreamEvent>, ClientError> {
         if let Some(error) = &chunk.error {
             self.finished = true;
-            return Err(error_from_value(error));
+            let err = error_from_value(error);
+            let rate_limited = matches!(&err, ClientError::Api { kind, .. } if kind == "http_429");
+            return Err(if rate_limited {
+                crate::usage::rate_limited(err, None, &error.to_string())
+            } else {
+                err
+            });
         }
         if let Some(usage) = chunk.usage {
             self.usage = Some(Usage {

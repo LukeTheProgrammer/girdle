@@ -10,7 +10,8 @@ use ratatui::{TerminalOptions, Viewport};
 
 use crate::auth::read_masked;
 use crate::cli::ModelCommand;
-use crate::picker::{Outcome, Picker, load_platforms, resolve_all};
+use crate::picker::{Outcome, Picker, annotate, load_platforms, resolve_all};
+use girdle_core::usage::UsageStore;
 
 /// The most rows the picker takes on the command line.
 const MAX_HEIGHT: u16 = 20;
@@ -79,7 +80,9 @@ async fn pick(mut settings: Settings) -> Result<(), String> {
         let (current_provider, current_model) = resolve_current(&store, &settings);
 
         eprintln!("Loading model lists…");
-        let platforms = load_platforms(resolve_all(&store, &settings)).await;
+        let mut platforms = load_platforms(resolve_all(&store, &settings)).await;
+        let usage = UsageStore::beside(settings.path()).load();
+        annotate(&mut platforms, &usage, girdle_core::usage::now());
         let mut picker = Picker::loading(current_provider, current_model);
         picker.set_platforms(platforms);
 

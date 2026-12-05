@@ -212,6 +212,25 @@ Groq, Gemini, Cerebras, Ollama, Anthropic and OpenAI serve.
 
 So when one platform runs out, `/model`, ← and a few keys move you to the next.
 
+### Usage and rate limits
+
+Girdle remembers what platforms say about their limits, in `~/.girdle/usage.json` (next to
+the settings file), and the picker shows it:
+
+- When a request is refused for a rate limit or quota (HTTP 429), the model is marked
+  `⚠ rate-limited · 2m`, or the whole platform `⚠ 6h` for OpenRouter's daily free-model cap.
+  The wait comes from the platform's reply (`Retry-After`, OpenRouter's `X-RateLimit-Reset`,
+  Gemini's `retryDelay`, or "try again in …"); when it gives none, a daily limit is assumed
+  to reset at midnight UTC and any other limit after a minute.
+- Platforms that report what is left with every reply (Groq, and Cerebras) show it next to
+  the model, such as `812/1000 left · resets 1h`.
+- A request that works clears the mark.
+- When the model in use is limited, `/model` opens on the first platform that is not.
+
+After a refusal, Girdle also says which platform ran out and when to try again. These are
+hints from what Girdle has seen, not live figures: limits used from elsewhere (another app,
+the provider's website) only show up once Girdle hits them.
+
 ```sh
 girdle model                                   # choose from the list
 girdle model show                              # the model and provider Girdle will use, and why

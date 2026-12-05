@@ -438,8 +438,11 @@ fn parse_models(body: &str) -> Result<Vec<ModelInfo>, ClientError> {
     #[derive(serde::Deserialize)]
     struct Entry {
         id: String,
-        #[serde(default, alias = "context_window")]
+        #[serde(default)]
         context_length: Option<u64>,
+        /// Groq's name for it; some lists have both.
+        #[serde(default)]
+        context_window: Option<u64>,
         #[serde(default)]
         supported_parameters: Option<Vec<String>>,
     }
@@ -453,7 +456,7 @@ fn parse_models(body: &str) -> Result<Vec<ModelInfo>, ClientError> {
                 .supported_parameters
                 .is_some_and(|params| params.iter().any(|p| p == "tools")),
             id: entry.id,
-            context_length: entry.context_length,
+            context_length: entry.context_length.or(entry.context_window),
         })
         .collect())
 }
@@ -474,6 +477,7 @@ const NOT_CHAT: &[&str] = &[
     "audio",
     "speech",
     "live",
+    "orpheus",
 ];
 
 /// Lists the chat models `provider` serves. For OpenRouter, only free models with tool
@@ -522,6 +526,14 @@ pub enum ReplyStream {
 }
 
 impl ReplyStream {
+    /// Requests left, if the provider reported them with this reply.
+    pub fn rate(&self) -> Option<crate::usage::RateSnapshot> {
+        match self {
+            ReplyStream::Anthropic(_) => None,
+            ReplyStream::OpenAi(stream) => stream.rate,
+        }
+    }
+
     /// Waits for the next event. Returns `None` when the stream ends.
     pub async fn next(&mut self) -> Option<Result<StreamEvent, ClientError>> {
         match self {
@@ -625,7 +637,7 @@ mod tests {
         let body = r#"{"data": [
             {"id": "a/free-tools:free", "context_length": 1000, "supported_parameters": ["tools", "max_tokens"]},
             {"id": "b/paid", "supported_parameters": ["max_tokens"]},
-            {"id": "c/bare"}
+            {"id": "c/bare", "context_length": 8192, "context_window": 131072}
         ]}"#;
         assert_eq!(
             parse_models(body).unwrap(),
@@ -644,7 +656,7 @@ mod tests {
                 },
                 ModelInfo {
                     id: "c/bare".into(),
-                    context_length: None,
+                    context_length: Some(8192),
                     tools: false,
                     free: false,
                 },

@@ -3,6 +3,7 @@
 use serde_json::Value;
 
 use crate::provider::Provider;
+use crate::usage::UsageReport;
 
 /// Identifies one tool call within a session, so a front end can match a
 /// [`AgentEvent::ToolEnd`] or an approval to the [`AgentEvent::ToolStart`] it belongs to.
@@ -51,6 +52,10 @@ pub enum AgentEvent {
 
     /// The API summarized the earlier conversation to keep it within the context window.
     Compacted,
+
+    /// What a request taught about the platform's rate limits, for the front end to record
+    /// and show.
+    Usage(UsageReport),
 
     /// Something the user should know that did not stop the turn, such as a failure to save
     /// the session.

@@ -21,6 +21,7 @@ mod sse;
 pub mod tool;
 pub mod tools;
 pub mod transcript;
+pub mod usage;
 
 pub use agent::{AgentConfig, AgentHandle, Conversation, spawn_agent};
 pub use credentials::{CredentialStore, SavedTo, SecretSource, StoreError};

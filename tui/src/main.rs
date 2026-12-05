@@ -255,7 +255,10 @@ async fn run(
 
         tokio::select! {
             event = agent.events.recv() => match event {
-                Some(event) => app.on_agent_event(event),
+                Some(event) => {
+                    app.on_agent_event(event);
+                    auth.record_usage(app.take_usage_reports());
+                }
                 // The agent task ended without being asked to, which means it panicked.
                 None => {
                     flush_history(terminal, &mut app, inline)?;

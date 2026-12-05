@@ -20,7 +20,8 @@ use tokio::task::JoinHandle;
 
 use crate::app::{Action, App};
 use crate::cli::AuthCommand;
-use crate::picker::{Picker, Platform, load_platforms, resolve_all, resolve_named};
+use crate::picker::{Picker, Platform, annotate, load_platforms, resolve_all, resolve_named};
+use girdle_core::usage::{UsageReport, UsageStore};
 
 /// The result of a browser login, sent back to the event loop.
 pub type LoginResult = Result<SecretString, String>;
@@ -241,6 +242,8 @@ pub struct AuthController {
     /// A browser login waiting for its callback.
     login: Option<JoinHandle<()>>,
     login_results: mpsc::Sender<LoginResult>,
+    /// Where rate limits are remembered.
+    usage: UsageStore,
     /// The model lists being fetched for the picker.
     picker_task: Option<JoinHandle<()>>,
     picker_results: mpsc::Sender<Vec<Platform>>,
@@ -260,8 +263,10 @@ impl AuthController {
     ) {
         let (login_tx, login_rx) = mpsc::channel(1);
         let (picker_tx, picker_rx) = mpsc::channel(1);
+        let usage = UsageStore::beside(settings.path());
         let controller = AuthController {
             store,
+            usage,
             settings,
             active: active.map(|r| (r.provider.label().to_owned(), r.source.clone())),
             login: None,
@@ -488,11 +493,21 @@ impl AuthController {
             task.abort();
         }
         let providers = resolve_all(&self.store, &self.settings);
+        let usage = self.usage.load();
         let results = self.picker_results.clone();
         self.picker_task = Some(tokio::spawn(async move {
-            let platforms = load_platforms(providers).await;
+            let mut platforms = load_platforms(providers).await;
+            annotate(&mut platforms, &usage, girdle_core::usage::now());
             let _ = results.send(platforms).await;
         }));
+    }
+
+    /// Remembers what requests reported about rate limits. Failing to write the record
+    /// only loses the hint, so errors are ignored.
+    pub fn record_usage(&self, reports: Vec<UsageReport>) {
+        for report in reports {
+            let _ = self.usage.record(&report);
+        }
     }
 
     /// Fills the open picker with the fetched rows.

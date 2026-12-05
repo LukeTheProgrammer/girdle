@@ -18,6 +18,7 @@ use crate::secret::{SecretString, redact_secrets};
 use crate::session::Session;
 use crate::tool::Tool;
 use crate::tools::SCRUBBED_ENV_VARS;
+use crate::usage::UsageReport;
 
 /// How many messages each channel buffers before the sender waits.
 const CHANNEL_CAPACITY: usize = 64;
@@ -524,11 +525,29 @@ async fn stream_reply(
     events: &mpsc::Sender<AgentEvent>,
     request: &MessagesRequest<'_>,
 ) -> Result<AssembledMessage, TurnError> {
-    let mut stream = client.stream(request).await?;
+    let mut stream = match client.stream(request).await {
+        Ok(stream) => stream,
+        Err(err) => {
+            report_limit(client, events, request, &err).await?;
+            return Err(err.into());
+        }
+    };
+    let accepted = UsageReport::Accepted {
+        platform: client.label().to_owned(),
+        model: request.model.to_owned(),
+        rate: stream.rate(),
+    };
+    emit(events, AgentEvent::Usage(accepted)).await?;
     let mut builder = MessageBuilder::new();
 
     while let Some(event) = stream.next().await {
-        let event = event?;
+        let event = match event {
+            Ok(event) => event,
+            Err(err) => {
+                report_limit(client, events, request, &err).await?;
+                return Err(err.into());
+            }
+        };
         match &event {
             StreamEvent::ContentBlockDelta {
                 delta: Delta::TextDelta { text },
@@ -544,6 +563,30 @@ async fn stream_reply(
         builder.apply(&event);
     }
     Ok(builder.finish())
+}
+
+/// Tells the front end when a request was refused for a rate limit or quota.
+async fn report_limit(
+    client: &Provider,
+    events: &mpsc::Sender<AgentEvent>,
+    request: &MessagesRequest<'_>,
+    err: &ClientError,
+) -> Result<(), TurnError> {
+    if let ClientError::RateLimited {
+        message,
+        retry_after_secs,
+        ..
+    } = err
+    {
+        let report = UsageReport::Limited {
+            platform: client.label().to_owned(),
+            model: request.model.to_owned(),
+            retry_after_secs: *retry_after_secs,
+            message: message.clone(),
+        };
+        emit(events, AgentEvent::Usage(report)).await?;
+    }
+    Ok(())
 }
 
 /// Runs `work` until it finishes, or until the user cancels the turn or shuts down.
@@ -776,6 +819,9 @@ mod tests {
     async fn collect_turn(agent: &mut AgentHandle, approve: bool) -> Vec<AgentEvent> {
         let mut turn = Vec::new();
         while let Some(event) = agent.events.recv().await {
+            if matches!(event, AgentEvent::Usage(_)) {
+                continue;
+            }
             if let AgentEvent::ApprovalNeeded { id, .. } = &event {
                 let answer = if approve {
                     UserCommand::Approve(id.clone())
@@ -946,6 +992,9 @@ mod tests {
     ) -> Vec<AgentEvent> {
         let mut seen = Vec::new();
         while let Some(event) = agent.events.recv().await {
+            if matches!(event, AgentEvent::Usage(_)) {
+                continue;
+            }
             let done = wanted(&event);
             seen.push(event);
             if done {
@@ -1299,6 +1348,71 @@ mod tests {
         let bodies = server.await.unwrap();
         assert_eq!(bodies[0]["model"], "claude-opus-5-5");
         assert_eq!(bodies[1]["model"], "claude-other");
+    }
+
+    /// Every event of one turn, Usage events included.
+    async fn raw_turn(agent: &mut AgentHandle) -> Vec<AgentEvent> {
+        let mut turn = Vec::new();
+        while let Some(event) = agent.events.recv().await {
+            let end = matches!(event, AgentEvent::TurnFinished | AgentEvent::Error(_));
+            turn.push(event);
+            if end {
+                return turn;
+            }
+        }
+        turn
+    }
+
+    #[tokio::test]
+    async fn rate_limits_and_accepted_requests_are_reported() {
+        let limited = Reply {
+            status: 429,
+            body:
+                json!({"error": {"message": "Rate limit exceeded: free-models-per-day", "code": 429,
+                "metadata": {"headers": {"X-RateLimit-Reset": "4102444800000"}}}})
+                .to_string(),
+        };
+        let ok = chat_sse(&[
+            json!({"choices": [{"delta": {"content": "Hi"}, "finish_reason": "stop"}]}),
+        ]);
+        let (url, _server) = fake_api(vec![limited, ok]).await;
+        let config = AgentConfig {
+            model: "a:free".into(),
+            system_prompt: "test".into(),
+            ..AgentConfig::default()
+        };
+        let mut agent = spawn_agent(
+            Provider::from(crate::openai::Client::new(url, Some("k".into()))),
+            config,
+            vec![],
+            Conversation::default(),
+        );
+
+        agent
+            .commands
+            .send(UserCommand::Submit("hi".into()))
+            .await
+            .unwrap();
+        let turn = raw_turn(&mut agent).await;
+        assert!(matches!(
+            &turn[0],
+            AgentEvent::Usage(UsageReport::Limited { platform, model, retry_after_secs: Some(secs), .. })
+                if platform == "openai-compatible" && model == "a:free" && *secs > 0
+        ));
+        assert!(
+            matches!(turn.last(), Some(AgentEvent::Error(msg)) if msg.contains("free-models-per-day"))
+        );
+
+        agent
+            .commands
+            .send(UserCommand::Submit("again".into()))
+            .await
+            .unwrap();
+        let turn = raw_turn(&mut agent).await;
+        assert!(matches!(
+            &turn[0],
+            AgentEvent::Usage(UsageReport::Accepted { rate: None, .. })
+        ));
     }
 
     #[tokio::test]

@@ -36,6 +36,15 @@ pub enum ClientError {
     #[error("API error ({kind}): {message}")]
     Api { kind: String, message: String },
 
+    /// The API refused the request for a rate limit or quota (HTTP 429).
+    #[error("API error ({kind}): {message}")]
+    RateLimited {
+        kind: String,
+        message: String,
+        /// Seconds until it should work again, if the API said.
+        retry_after_secs: Option<u64>,
+    },
+
     #[error("could not parse stream event: {0}")]
     BadEvent(#[from] serde_json::Error),
 }
@@ -89,8 +98,14 @@ impl Client {
 
         let status = response.status();
         if !status.is_success() {
+            let headers = response.headers().clone();
             let body = response.text().await.unwrap_or_default();
-            return Err(api_error_from_body(status, &body));
+            let err = api_error_from_body(status, &body);
+            return Err(if status.as_u16() == 429 {
+                crate::usage::rate_limited(err, Some(&headers), &body)
+            } else {
+                err
+            });
         }
 
         Ok(MessageStream {

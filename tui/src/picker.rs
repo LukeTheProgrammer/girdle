@@ -26,6 +26,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Padding, Paragraph, Wrap};
 
 use crate::text::sanitize;
+use girdle_core::usage::{Usage, describe_wait};
 
 /// How long to wait for one platform's model list.
 const LIST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -35,11 +36,22 @@ const PAGE: usize = 10;
 const PLATFORMS_WIDTH: u16 = 20;
 
 /// One model a platform serves.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ModelRow {
     pub id: String,
     /// Context size and price, for display.
     pub detail: String,
+    /// What is known about its rate limits.
+    pub usage: Option<ModelUsage>,
+}
+
+/// What is known about a model's rate limits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelUsage {
+    /// Refused requests recently; the text says why and for how long.
+    Limited(String),
+    /// Requests left, as last reported.
+    Left(String),
 }
 
 /// Whether a platform can be used now.
@@ -58,6 +70,66 @@ pub enum Status {
 pub struct Platform {
     pub name: String,
     pub status: Status,
+    /// Set when the whole platform is out of requests: why, and for how long.
+    pub limit: Option<Limited>,
+}
+
+/// A platform-wide limit, for display.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Limited {
+    pub reason: String,
+    /// How long until it resets, such as `4h59m`.
+    pub wait: String,
+    /// The same, rounded up to fit the platform pane, such as `5h`.
+    pub short_wait: String,
+}
+
+/// A wait rounded up to one unit, such as `5h`, `14m` or `40s`.
+fn short_wait(until: u64, now: u64) -> String {
+    let secs = until.saturating_sub(now);
+    if secs >= 3600 {
+        format!("{}h", secs.div_ceil(3600))
+    } else if secs >= 60 {
+        format!("{}m", secs.div_ceil(60))
+    } else {
+        format!("{secs}s")
+    }
+}
+
+/// Marks limited platforms and models, and requests left, from the usage record.
+pub fn annotate(platforms: &mut [Platform], usage: &Usage, now: u64) {
+    for platform in platforms {
+        platform.limit = usage
+            .platform_limit(&platform.name, now)
+            .map(|limit| Limited {
+                reason: limit.reason.clone(),
+                wait: describe_wait(limit.until, now),
+                short_wait: short_wait(limit.until, now),
+            });
+        let name = platform.name.clone();
+        if let Status::Ready(models) = &mut platform.status {
+            for row in models {
+                row.usage = if let Some(limit) = usage.model_limit(&name, &row.id, now) {
+                    Some(ModelUsage::Limited(format!(
+                        "{} · {}",
+                        limit.reason,
+                        describe_wait(limit.until, now)
+                    )))
+                } else {
+                    usage.remaining_for(&name, &row.id, now).map(|left| {
+                        let mut text = match left.limit {
+                            Some(limit) => format!("{}/{limit} left", left.requests),
+                            None => format!("{} left", left.requests),
+                        };
+                        if let Some(at) = left.resets_at {
+                            text.push_str(&format!(" · resets {}", describe_wait(at, now)));
+                        }
+                        ModelUsage::Left(text)
+                    })
+                };
+            }
+        }
+    }
 }
 
 impl Platform {
@@ -122,6 +194,7 @@ impl Picker {
         self.loading = false;
         self.filter.clear();
         let (provider, model) = self.current.clone();
+        // Start on the model in use, unless it has run out.
         let in_use = self.platforms.iter().enumerate().find_map(|(p, platform)| {
             if provider
                 .as_deref()
@@ -130,7 +203,8 @@ impl Picker {
                 return None;
             }
             let m = platform.models().iter().position(|row| row.id == model)?;
-            Some((p, m))
+            let limited = matches!(platform.models()[m].usage, Some(ModelUsage::Limited(_)));
+            (!limited).then_some((p, m))
         });
         match in_use {
             Some((p, m)) => {
@@ -139,10 +213,13 @@ impl Picker {
                 self.focus = Focus::Models;
             }
             None => {
+                // Otherwise on the first usable platform that has not run out.
+                let usable = |p: &Platform| matches!(p.status, Status::Ready(_));
                 self.platform = self
                     .platforms
                     .iter()
-                    .position(|p| matches!(p.status, Status::Ready(_)))
+                    .position(|p| usable(p) && p.limit.is_none())
+                    .or_else(|| self.platforms.iter().position(usable))
                     .unwrap_or(0);
                 self.model = 0;
                 self.focus = Focus::Platforms;
@@ -324,10 +401,13 @@ impl Picker {
         let mut lines = vec![Line::from(heading("Platforms", focused))];
         let width = inner.width as usize;
         for (index, platform) in self.platforms.iter().enumerate() {
-            let (badge, badge_style) = match &platform.status {
-                Status::Ready(models) => (models.len().to_string(), Style::new().green()),
-                Status::NeedsKey { .. } => ("+key".to_owned(), Style::new().yellow()),
-                Status::Unavailable { .. } => ("–".to_owned(), Style::new().dark_gray()),
+            let (badge, badge_style) = match (&platform.status, &platform.limit) {
+                (Status::Ready(_), Some(limited)) => {
+                    (format!("⚠ {}", limited.short_wait), Style::new().red())
+                }
+                (Status::Ready(models), None) => (models.len().to_string(), Style::new().green()),
+                (Status::NeedsKey { .. }, _) => ("+key".to_owned(), Style::new().yellow()),
+                (Status::Unavailable { .. }, _) => ("–".to_owned(), Style::new().dark_gray()),
             };
             let highlighted = index == self.platform;
             let pointer = if highlighted { "› " } else { "  " };
@@ -359,7 +439,12 @@ impl Picker {
         };
 
         let mut title = vec![heading(&platform.name, focused)];
-        if matches!(platform.status, Status::Ready(_)) {
+        if let Some(limited) = &platform.limit {
+            title.push(" · ".dim());
+            title.push(
+                Span::from(format!("⚠ {}, resets in {}", limited.reason, limited.wait)).red(),
+            );
+        } else if matches!(platform.status, Status::Ready(_)) {
             title.push(" · ".dim());
             if self.filter.is_empty() {
                 title.push("filter: (type to search)".dim());
@@ -392,6 +477,15 @@ impl Picker {
                     ];
                     if !row.detail.is_empty() {
                         spans.push(Span::from(format!("  {}", sanitize(&row.detail))).dim());
+                    }
+                    match &row.usage {
+                        Some(ModelUsage::Limited(text)) => {
+                            spans.push(Span::from(format!("  ⚠ {text}")).red());
+                        }
+                        Some(ModelUsage::Left(text)) => {
+                            spans.push(Span::from(format!("  {text}")).green());
+                        }
+                        None => {}
                     }
                     if in_use_here && &row.id == current_model {
                         spans.push(Span::from("  (in use)").green());
@@ -507,6 +601,7 @@ pub async fn load_platforms(
         platforms.push(Platform {
             name: known.name.to_owned(),
             status,
+            limit: None,
         });
     }
     platforms
@@ -537,6 +632,7 @@ fn ready(known: KnownProvider, models: Vec<ModelInfo>) -> Status {
                 ModelRow {
                     id: model.id,
                     detail: detail.join(", "),
+                    usage: None,
                 }
             })
             .collect(),
@@ -574,10 +670,11 @@ mod tests {
                 ids.iter()
                     .map(|id| ModelRow {
                         id: (*id).into(),
-                        detail: String::new(),
+                        ..ModelRow::default()
                     })
                     .collect(),
             ),
+            limit: None,
         }
     }
 
@@ -591,12 +688,14 @@ mod tests {
                 status: Status::NeedsKey {
                     hint: "free key".into(),
                 },
+                limit: None,
             },
             Platform {
                 name: "ollama".into(),
                 status: Status::Unavailable {
                     reason: "Not running here.".into(),
                 },
+                limit: None,
             },
         ]);
         picker
@@ -681,6 +780,57 @@ mod tests {
     #[test]
     fn renders_platforms_and_models() {
         insta::assert_snapshot!(render(&picker()));
+    }
+
+    #[test]
+    fn limits_are_shown_and_skipped() {
+        use girdle_core::usage::{RateSnapshot, UsageReport};
+        let now = 1_000_000;
+        let mut usage = Usage::default();
+        usage.apply(
+            &UsageReport::Limited {
+                platform: "openrouter".into(),
+                model: "free-a:free".into(),
+                retry_after_secs: Some(6 * 3600),
+                message: "Rate limit exceeded: free-models-per-day".into(),
+            },
+            now,
+        );
+        usage.apply(
+            &UsageReport::Limited {
+                platform: "groq".into(),
+                model: "llama-b".into(),
+                retry_after_secs: Some(120),
+                message: "Rate limit reached".into(),
+            },
+            now,
+        );
+        usage.apply(
+            &UsageReport::Accepted {
+                platform: "groq".into(),
+                model: "qwen-c".into(),
+                rate: Some(RateSnapshot {
+                    remaining: Some(812),
+                    limit: Some(1000),
+                    reset_secs: Some(3600),
+                }),
+            },
+            now,
+        );
+
+        let mut picker = Picker::loading(Some("groq".into()), "llama-b");
+        let mut platforms = vec![
+            ready("openrouter", &["free-a:free"]),
+            ready("groq", &["llama-a", "llama-b", "qwen-c"]),
+        ];
+        annotate(&mut platforms, &usage, now);
+        picker.set_platforms(platforms);
+        // The model in use is limited, so the picker starts on the platform pane, on the
+        // first platform that has not run out.
+        assert_eq!(picker.focus, Focus::Platforms);
+        assert_eq!(picker.platform, 1);
+        picker.on_key(press(KeyCode::Right));
+        insta::assert_snapshot!(render(&picker));
     }
 
     #[test]

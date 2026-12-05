@@ -7,6 +7,7 @@ use std::cell::Cell;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use girdle_core::transcript::TranscriptEntry;
+use girdle_core::usage::{self, Usage, UsageReport};
 use girdle_core::{AgentEvent, SecretString, ToolCallId};
 
 use crate::history::HistoryCell;
@@ -107,6 +108,10 @@ pub struct App {
     pub auth_prompt: Option<AuthPrompt>,
     /// The model picker, while it is open.
     pub picker: Option<Picker>,
+    /// Rate-limit reports from the agent, waiting to be recorded.
+    usage_reports: Vec<UsageReport>,
+    /// What to say about the last rate limit, once its turn fails.
+    limit_notice: Option<String>,
     /// True while the agent is working on a turn.
     pub busy: bool,
     /// Finished cells waiting to be written to the scrollback.
@@ -117,6 +122,34 @@ pub struct App {
     pub scroll: Option<usize>,
     /// The largest useful `scroll`, as of the last draw.
     pub max_scroll: Cell<usize>,
+}
+
+/// Says which platform ran out and when it should work again.
+fn limit_notice(report: &UsageReport) -> String {
+    let UsageReport::Limited {
+        platform, model, ..
+    } = report
+    else {
+        return String::new();
+    };
+    let now = usage::now();
+    let mut scratch = Usage::default();
+    scratch.apply(report, now);
+    match scratch.model_limit(platform, model, now) {
+        Some(limit) => {
+            let what = if limit.model.is_some() {
+                format!("{platform} ({model})")
+            } else {
+                platform.clone()
+            };
+            format!(
+                "{what}: {}, try again in {}. Type /model to switch to another platform or model.",
+                limit.reason,
+                usage::describe_wait(limit.until, now)
+            )
+        }
+        None => format!("{platform} is rate-limited. Type /model to switch."),
+    }
 }
 
 /// Whether an error message reports a rate limit or exhausted quota.
@@ -142,6 +175,8 @@ impl App {
             approval: None,
             auth_prompt: None,
             picker: None,
+            usage_reports: Vec::new(),
+            limit_notice: None,
             busy: false,
             history: Vec::new(),
             log: Vec::new(),
@@ -181,6 +216,11 @@ impl App {
     /// Adds a note to the scrollback.
     pub fn notice(&mut self, text: impl Into<String>) {
         self.history.push(HistoryCell::Notice(text.into()));
+    }
+
+    /// Hands over the rate-limit reports received since the last call.
+    pub fn take_usage_reports(&mut self) -> Vec<UsageReport> {
+        std::mem::take(&mut self.usage_reports)
     }
 
     /// Moves the cells finished since the last call into [`App::log`], for fullscreen mode.
@@ -255,15 +295,23 @@ impl App {
                 self.approval = None;
                 self.busy = false;
             }
+            AgentEvent::Usage(report) => {
+                if let UsageReport::Limited { .. } = &report {
+                    self.limit_notice = Some(limit_notice(&report));
+                }
+                self.usage_reports.push(report);
+            }
             AgentEvent::Error(message) => {
                 self.finish_live();
                 let rate_limited = is_rate_limit(&message);
                 self.history.push(HistoryCell::Error(message));
-                if rate_limited {
-                    self.notice(
-                        "This model or provider is rate-limited. Type /model to switch to another \
-                         one.",
-                    );
+                let notice = self.limit_notice.take();
+                if rate_limited || notice.is_some() {
+                    self.notice(notice.unwrap_or_else(|| {
+                        "This model or provider is rate-limited. Type /model to switch to \
+                         another one."
+                            .to_owned()
+                    }));
                 }
                 self.approval = None;
                 self.busy = false;
@@ -862,6 +910,7 @@ mod tests {
             status: crate::picker::Status::NeedsKey {
                 hint: "free key".into(),
             },
+            limit: None,
         }]);
         app.picker = Some(picker);
         assert_eq!(app.on_key(press(KeyCode::Enter)), None);
@@ -871,6 +920,22 @@ mod tests {
             Some(AuthPrompt::PasteKey { ref provider, then_pick: true, .. })
                 if provider.as_deref() == Some("groq")
         ));
+    }
+
+    #[test]
+    fn a_reported_limit_says_when_it_resets() {
+        let mut app = App::new("m");
+        app.on_agent_event(AgentEvent::Usage(UsageReport::Limited {
+            platform: "groq".into(),
+            model: "llama".into(),
+            retry_after_secs: Some(600),
+            message: "Rate limit reached".into(),
+        }));
+        app.on_agent_event(AgentEvent::Error("API error (http_429): Rate limit".into()));
+        let cells = app.take_history();
+        assert!(matches!(cells.last(), Some(HistoryCell::Notice(s))
+            if s.contains("groq (llama): rate-limited, try again in 10m")));
+        assert_eq!(app.take_usage_reports().len(), 1);
     }
 
     #[test]
