@@ -44,11 +44,10 @@ clears the input, then quits. Before every write, edit and bash call it asks `Al
 press `y` to allow, `n` or Esc to deny. Read runs without asking inside the working
 directory, and asks for files outside it.
 
-Type `/model` to see the current model, `/model <model>` to switch models for the rest of the
-session (for example `/model baidu/ernie-5.5-flash-preview:free`), or `/model <model>
-<provider>` to switch provider too (for example `/model claude-opus-5-5 anthropic`); the
-provider's key must be stored (see [API keys](#api-keys)) or set in the environment. To
-change the model for new sessions, see [Choosing a model](#choosing-a-model).
+Type `/model` to choose a model from a list (see [Choosing a model](#choosing-a-model)), or
+`/model <model> [provider]` to switch straight to one for the rest of the session (for example
+`/model claude-opus-5-5 anthropic`). When a request fails because a model or provider is
+rate-limited, Girdle suggests `/model` so you can move to another one.
 
 `girdle --inline` uses only the bottom 12 rows of the terminal instead: they show the
 streaming reply, the tool sidebar and the input box, and finished messages are printed above
@@ -85,9 +84,9 @@ The easiest way is to log in from inside Girdle:
 - `/login`: log in to OpenRouter in your browser. Girdle opens the OpenRouter sign-in page,
   waits for it on a temporary `localhost` port (OAuth with PKCE), and receives a new
   OpenRouter API key for your account.
-- `/auth` or `/auth <provider>`: paste a key for `openrouter`, `anthropic`, `openai` or
-  `openai-compatible` into a masked prompt. Without a provider, an `sk-ant-` key is saved
-  for Anthropic and anything else for OpenRouter.
+- `/auth` or `/auth <provider>`: paste a key for any provider below into a masked prompt.
+  Without a provider, the key's prefix decides: `sk-ant-` is Anthropic, `gsk_` Groq, `AIza`
+  Gemini, `csk-` Cerebras, and anything else OpenRouter.
 - `/auth status`: show which keys are stored, where, and which one is in use.
 - `/logout [provider]`: delete the stored key for one provider, or all of them.
 
@@ -117,8 +116,8 @@ is replaced with `[REDACTED]`.
 ### Environment variables
 
 Keys in environment variables still work, and they win over stored keys:
-`OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or `GIRDLE_API_KEY` for any
-provider. Girdle no longer reads `.env` files. If you used to load a `.env` from your shell
+`OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GROQ_API_KEY`,
+`GEMINI_API_KEY`, `CEREBRAS_API_KEY`, or `GIRDLE_API_KEY` for any provider. Girdle no longer reads `.env` files. If you used to load a `.env` from your shell
 profile, move the key into the keyring and drop that line:
 
 ```sh
@@ -129,14 +128,32 @@ girdle auth set openrouter          # paste the key
 ## Providers
 
 Girdle talks to either the Anthropic Messages API or any OpenAI-compatible chat-completions
-API (OpenRouter, OpenAI, Groq, Gemini's OpenAI endpoint, Ollama, ...).
+API. These providers are built in:
+
+| provider     | cost                 | key                                                      |
+|--------------|----------------------|----------------------------------------------------------|
+| `openrouter` | free models, limited | `/login`, or https://openrouter.ai/keys                  |
+| `groq`       | free tier            | https://console.groq.com/keys                            |
+| `gemini`     | free tier            | https://aistudio.google.com/apikey                       |
+| `cerebras`   | trial credit         | https://cloud.cerebras.ai                                |
+| `ollama`     | free, runs locally   | none; install from https://ollama.com and `ollama pull`  |
+| `anthropic`  | paid                 | https://console.anthropic.com                            |
+| `openai`     | paid                 | https://platform.openai.com/api-keys                     |
+
+`openai-compatible` covers any other server, given `GIRDLE_BASE_URL`.
+
+Free tiers have rate limits and daily caps, and they change often; check each provider's
+limits page. OpenRouter allows 50 free-model requests a day until you have bought $10 of
+credit, then 1,000. Gemini's free tier may use your prompts to improve Google's models.
+Cerebras's free tier was reported to have become a one-time trial credit in mid-2026.
 
 The provider is picked like this:
 
-1. `GIRDLE_PROVIDER`, if set: `openrouter`, `anthropic`, `openai` or `openai-compatible`.
-2. Otherwise OpenRouter, if `OPENROUTER_API_KEY` is set, then Anthropic, if
-   `ANTHROPIC_API_KEY` is set.
-3. Otherwise the first stored key, in the order OpenRouter, Anthropic, OpenAI.
+1. `GIRDLE_PROVIDER`, if set (or `provider` in the settings file).
+2. Otherwise OpenRouter, if `OPENROUTER_API_KEY` is set, then Anthropic if
+   `ANTHROPIC_API_KEY` is, then Groq, Gemini or Cerebras if their key variable is.
+3. Otherwise the first stored key, in the order OpenRouter, Anthropic, OpenAI, Groq,
+   Gemini, Cerebras.
 4. With no key at all, Girdle still starts and asks you to run `/login` or `/auth`.
 
 ### OpenRouter (the default)
@@ -165,24 +182,32 @@ use this one (or `girdle model set claude-opus-5-5 --provider anthropic`).
 
 ### Other OpenAI-compatible APIs
 
+Groq, Gemini, Cerebras, Ollama and OpenAI have no default model: choose one with
+`girdle model` or `/model`, which list what each provider serves.
+
+For any other OpenAI-compatible server, give the base URL (including `/v1` or similar) and,
+if it needs one, store a key with `girdle auth set openai-compatible`:
+
 ```sh
-# OpenAI: store the key with `girdle auth set openai`, then
-export GIRDLE_PROVIDER=openai
-export GIRDLE_MODEL=gpt-model-id
-
-# Anything else: give the base URL (including /v1 or similar); store a key with
-# `girdle auth set openai-compatible` if the server needs one
 export GIRDLE_PROVIDER=openai-compatible
-export GIRDLE_BASE_URL=http://localhost:11434/v1     # Ollama
-export GIRDLE_MODEL=qwen3:32b
+export GIRDLE_BASE_URL=https://llm.example.com/v1
+export GIRDLE_MODEL=some-model
 ```
-
-`GIRDLE_MODEL` is required for these, since there is no sensible default.
 
 ## Choosing a model
 
+`girdle model` (or `/model` inside Girdle) opens a list of every model you can use: the
+free OpenRouter models with tool calling, and the models Groq, Gemini, Cerebras, Ollama,
+Anthropic and OpenAI serve, fetched live from each one. Move with the arrow keys, type to
+filter (for example `groq llama`), and press Enter. The choice is saved as the default in
+`~/.girdle/settings.json`, and inside Girdle it takes effect at once, keeping the
+conversation. Providers without a key are listed too; choosing one asks for its key, then
+shows its models. So when one provider runs out, `/model` and a few keys move you to the
+next.
+
 ```sh
-girdle model                                   # the model and provider Girdle will use, and why
+girdle model                                   # choose from the list
+girdle model show                              # the model and provider Girdle will use, and why
 girdle model list                              # free OpenRouter models with tool calling
 girdle model list --all                        # ...paid ones too
 girdle model set <model> [--provider <name>]   # save the default in ~/.girdle/settings.json
@@ -190,7 +215,7 @@ girdle model unset                             # remove the saved default
 girdle --model <model> [--provider <name>]     # this run only
 ```
 
-Inside Girdle, `/model` does the same for the current session.
+`/model <model> [provider]` switches for the current session only, without saving.
 
 ## Settings file
 

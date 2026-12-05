@@ -14,6 +14,7 @@ mod cli;
 mod history;
 mod input;
 mod model;
+mod picker;
 mod text;
 mod ui;
 
@@ -121,7 +122,8 @@ async fn run_app(options: RunOptions, mut settings: Settings) -> Result<(), Stri
              to paste a key.",
         );
     }
-    let (auth, login_results) = AuthController::new(store, settings, resolved.as_ref());
+    let (auth, login_results, picker_rows) =
+        AuthController::new(store, settings, resolved.as_ref());
     let agent = spawn_agent(
         resolved.map(|resolved| resolved.provider),
         config,
@@ -131,7 +133,16 @@ async fn run_app(options: RunOptions, mut settings: Settings) -> Result<(), Stri
 
     let (guard, mut terminal) =
         TerminalGuard::new(inline).map_err(|err| format!("cannot set up the terminal: {err}"))?;
-    let result = run(&mut terminal, app, agent, auth, login_results, inline).await;
+    let result = run(
+        &mut terminal,
+        app,
+        agent,
+        auth,
+        login_results,
+        picker_rows,
+        inline,
+    )
+    .await;
     // Clear the viewport so the shell prompt comes back below the conversation.
     let _ = terminal.clear();
     drop(guard);
@@ -227,6 +238,7 @@ async fn run(
     mut agent: AgentHandle,
     mut auth: AuthController,
     mut login_results: mpsc::Receiver<LoginResult>,
+    mut picker_rows: mpsc::Receiver<Vec<picker::Row>>,
     inline: bool,
 ) -> std::io::Result<()> {
     let mut keys = spawn_key_reader();
@@ -250,6 +262,7 @@ async fn run(
                     return Err(std::io::Error::other("the agent stopped unexpectedly"));
                 }
             },
+            Some(rows) = picker_rows.recv() => auth.finish_picker(rows, &mut app),
             Some(result) = login_results.recv() => {
                 let commands = auth.finish_login(result, &mut app);
                 if send_all(&agent, commands).await.is_err() {
@@ -266,7 +279,7 @@ async fn run(
                         Action::Deny(id) => vec![UserCommand::Deny(id)],
                         Action::Cancel => vec![UserCommand::Cancel],
                         Action::SetModel { model, provider } => {
-                            auth.switch_model(model, provider, &mut app)
+                            auth.switch_model(model, provider, &mut app, false)
                         }
                         auth_action => auth.handle(auth_action, &mut app).await,
                     };

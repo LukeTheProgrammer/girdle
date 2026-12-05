@@ -19,8 +19,30 @@ use crate::secret::SecretString;
 
 const KEYRING_SERVICE: &str = "girdle";
 
-/// Known provider names stored in the credential store, in default auto-detection order.
-pub const PROVIDERS: &[&str] = &["openrouter", "anthropic", "openai", "openai-compatible"];
+/// Provider names that keys can be stored for, in default auto-detection order. Ollama
+/// runs locally and needs no key, so it is not listed.
+pub const PROVIDERS: &[&str] = &[
+    "openrouter",
+    "anthropic",
+    "openai",
+    "groq",
+    "gemini",
+    "cerebras",
+    "openai-compatible",
+];
+
+/// The environment variable that holds `provider`'s key, if it has one.
+pub fn key_env_var(provider: &str) -> Option<&'static str> {
+    match provider {
+        "openrouter" => Some("OPENROUTER_API_KEY"),
+        "anthropic" => Some("ANTHROPIC_API_KEY"),
+        "openai" => Some("OPENAI_API_KEY"),
+        "groq" => Some("GROQ_API_KEY"),
+        "gemini" => Some("GEMINI_API_KEY"),
+        "cerebras" => Some("CEREBRAS_API_KEY"),
+        _ => None,
+    }
+}
 
 /// Normalizes user-provided provider names to the canonical key used by the store.
 pub fn normalize_provider(name: &str) -> Result<String, StoreError> {
@@ -28,6 +50,10 @@ pub fn normalize_provider(name: &str) -> Result<String, StoreError> {
         "openrouter" => Ok("openrouter".to_owned()),
         "anthropic" => Ok("anthropic".to_owned()),
         "openai" => Ok("openai".to_owned()),
+        "groq" => Ok("groq".to_owned()),
+        "gemini" | "google" => Ok("gemini".to_owned()),
+        "cerebras" => Ok("cerebras".to_owned()),
+        "ollama" => Ok("ollama".to_owned()),
         "openai-compatible" | "openai_compatible" | "compatible" => {
             Ok("openai-compatible".to_owned())
         }
@@ -42,13 +68,21 @@ pub fn infer_provider(key: &str, configured_provider: Option<&str>) -> String {
     {
         return normalized;
     }
-    // `sk-ant-` keys are Anthropic's; everything else (including `sk-or-`) is assumed to
-    // be OpenRouter, the default provider.
-    if key.trim().starts_with("sk-ant-") {
-        "anthropic".to_owned()
+    // Known key prefixes; anything else (including `sk-or-`) is assumed to be OpenRouter,
+    // the default provider.
+    let key = key.trim();
+    let provider = if key.starts_with("sk-ant-") {
+        "anthropic"
+    } else if key.starts_with("gsk_") {
+        "groq"
+    } else if key.starts_with("AIza") {
+        "gemini"
+    } else if key.starts_with("csk-") {
+        "cerebras"
     } else {
-        "openrouter".to_owned()
-    }
+        "openrouter"
+    };
+    provider.to_owned()
 }
 
 /// Where a resolved credential came from.
@@ -87,7 +121,10 @@ pub struct CredentialStatus {
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
-    #[error("unknown provider {0:?}: use openrouter, anthropic, openai or openai-compatible")]
+    #[error(
+        "unknown provider {0:?}: use openrouter, anthropic, openai, groq, gemini, cerebras, \
+         ollama or openai-compatible"
+    )]
     UnknownProvider(String),
 
     #[error("API key cannot be empty")]
@@ -291,12 +328,7 @@ impl CredentialStore {
         let has_var = |name: &str| var(name).is_some_and(|v| !v.trim().is_empty());
         let mut out = Vec::new();
         for &provider in PROVIDERS {
-            let env_var = match provider {
-                "openrouter" => has_var("OPENROUTER_API_KEY").then_some("OPENROUTER_API_KEY"),
-                "anthropic" => has_var("ANTHROPIC_API_KEY").then_some("ANTHROPIC_API_KEY"),
-                "openai" => has_var("OPENAI_API_KEY").then_some("OPENAI_API_KEY"),
-                _ => None,
-            };
+            let env_var = key_env_var(provider).filter(|name| has_var(name));
             if let Some(var_name) = env_var {
                 out.push(CredentialStatus {
                     provider: provider.to_owned(),
@@ -639,6 +671,9 @@ mod tests {
         assert_eq!(infer_provider("sk-ant-api03-xyz", None), "anthropic");
         assert_eq!(infer_provider("sk-or-v1-xyz", None), "openrouter");
         assert_eq!(infer_provider("custom-key", None), "openrouter");
+        assert_eq!(infer_provider("gsk_abc", None), "groq");
+        assert_eq!(infer_provider("AIzaSyabc", None), "gemini");
+        assert_eq!(infer_provider("csk-abc", None), "cerebras");
         assert_eq!(infer_provider("sk-ant-xyz", Some("openai")), "openai");
     }
 }

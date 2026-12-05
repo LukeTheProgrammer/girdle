@@ -1,0 +1,15 @@
+---
+source: tui/src/picker.rs
+assertion_line: 505
+expression: terminal.backend().to_string()
+---
+"╭ Choose a model ──────────────────────────────────────────────────────────────╮"
+"│ Filter: (type to search)                                                     │"
+"│   openrouter free-a:free                                                     │"
+"│   groq       llama-a                                                         │"
+"│ › groq       llama-b  (in use)                                               │"
+"│   gemini     add a key: free key                                             │"
+"│   ollama     not running                                                     │"
+"│                                                                              │"
+"│                                                                              │"
+"╰──────────────────────── ↑↓ move · type to filter · Enter choose · Esc cancel ╯"

@@ -20,6 +20,7 @@ use tokio::task::JoinHandle;
 
 use crate::app::{Action, App};
 use crate::cli::AuthCommand;
+use crate::picker::{Picker, Row, load_rows, resolve_all, resolve_named};
 
 /// The result of a browser login, sent back to the event loop.
 pub type LoginResult = Result<SecretString, String>;
@@ -111,7 +112,7 @@ fn read_key_from_stdin() -> Result<SecretString, String> {
 }
 
 /// Prompts for a key on the terminal without echoing it.
-fn read_masked(label: &str) -> Result<SecretString, String> {
+pub fn read_masked(label: &str) -> Result<SecretString, String> {
     struct RawMode;
     impl Drop for RawMode {
         fn drop(&mut self) {
@@ -175,12 +176,7 @@ fn env_override(provider: &str) -> Option<&'static str> {
     if set("GIRDLE_API_KEY") {
         return Some("GIRDLE_API_KEY");
     }
-    let var = match provider {
-        "openrouter" => "OPENROUTER_API_KEY",
-        "anthropic" => "ANTHROPIC_API_KEY",
-        "openai" => "OPENAI_API_KEY",
-        _ => return None,
-    };
+    let var = girdle_core::credentials::key_env_var(provider)?;
     set(var).then_some(var)
 }
 
@@ -245,24 +241,31 @@ pub struct AuthController {
     /// A browser login waiting for its callback.
     login: Option<JoinHandle<()>>,
     login_results: mpsc::Sender<LoginResult>,
+    /// The model lists being fetched for the picker.
+    picker_task: Option<JoinHandle<()>>,
+    picker_results: mpsc::Sender<Vec<Row>>,
 }
 
 impl AuthController {
-    /// Returns the controller and the channel that receives browser-login results.
+    /// Returns the controller, and the channels that receive browser-login results and
+    /// the model picker's rows.
     pub fn new(
         store: CredentialStore,
         settings: Settings,
         active: Option<&ResolvedProvider>,
-    ) -> (Self, mpsc::Receiver<LoginResult>) {
-        let (tx, rx) = mpsc::channel(1);
+    ) -> (Self, mpsc::Receiver<LoginResult>, mpsc::Receiver<Vec<Row>>) {
+        let (login_tx, login_rx) = mpsc::channel(1);
+        let (picker_tx, picker_rx) = mpsc::channel(1);
         let controller = AuthController {
             store,
             settings,
             active: active.map(|r| (r.provider.label().to_owned(), r.source.clone())),
             login: None,
-            login_results: tx,
+            login_results: login_tx,
+            picker_task: None,
+            picker_results: picker_tx,
         };
-        (controller, rx)
+        (controller, login_rx, picker_rx)
     }
 
     /// Handles an auth action. Returns the commands to send to the agent.
@@ -278,7 +281,11 @@ impl AuthController {
                 }
                 Vec::new()
             }
-            Action::SaveApiKey { provider, key } => {
+            Action::SaveApiKey {
+                provider,
+                key,
+                then_pick,
+            } => {
                 let kind = match provider.as_deref().map(normalize_provider).transpose() {
                     Ok(Some(kind)) => kind,
                     Ok(None) => {
@@ -290,7 +297,21 @@ impl AuthController {
                         return Vec::new();
                     }
                 };
+                if then_pick {
+                    // Chosen from the picker: save the key, then show its models.
+                    if self.save_key(&kind, &key, app).is_some() {
+                        self.open_picker(app);
+                    }
+                    return Vec::new();
+                }
                 self.save_and_activate(&kind, key, app)
+            }
+            Action::OpenModelPicker => {
+                self.open_picker(app);
+                Vec::new()
+            }
+            Action::PickModel { provider, model } => {
+                self.switch_model(model, Some(provider), app, true)
             }
             Action::AuthStatus => {
                 let active = self
@@ -315,11 +336,14 @@ impl AuthController {
     /// Handles `/model <model> [provider]`. Without a provider, only the model changes.
     /// With one, Girdle switches to that provider, using its key from the environment or
     /// the credential store.
+    ///
+    /// With `persist`, the choice is also saved as the default in the settings file.
     pub fn switch_model(
         &mut self,
         model: String,
         provider: Option<String>,
         app: &mut App,
+        persist: bool,
     ) -> Vec<UserCommand> {
         let Some(name) = provider else {
             app.notice(format!("Now using model {model}."));
@@ -333,16 +357,7 @@ impl AuthController {
                 return Vec::new();
             }
         };
-        // Resolve as if GIRDLE_PROVIDER named this provider, so the usual key lookup and
-        // base URL settings apply.
-        let resolved = Provider::resolve_with(Some(&self.store), |var| {
-            if var == "GIRDLE_PROVIDER" {
-                Some(kind.clone())
-            } else {
-                self.settings.var(var)
-            }
-        });
-        let resolved = match resolved {
+        let resolved = match resolve_named(&self.store, &self.settings, &kind) {
             Ok(resolved) => resolved,
             Err(err) => {
                 app.notice(format!(
@@ -361,6 +376,16 @@ impl AuthController {
             "Now using {label} with model {model}, key from {}.",
             resolved.source
         ));
+        if persist {
+            let saved = self.settings.update_file(|file| {
+                file.model = Some(model.clone());
+                file.provider = Some(kind.clone());
+            });
+            match saved {
+                Ok(path) => app.notice(format!("Saved as the default in {}.", path.display())),
+                Err(err) => app.notice(format!("Could not save the default: {err}")),
+            }
+        }
         app.model = model.clone();
         app.authenticated = true;
         self.active = Some((label, resolved.source));
@@ -410,7 +435,29 @@ impl AuthController {
         key: SecretString,
         app: &mut App,
     ) -> Vec<UserCommand> {
-        let source = match self.store.save(kind, &key) {
+        let Some(source) = self.save_key(kind, &key, app) else {
+            return Vec::new();
+        };
+        let provider = match Provider::from_key_with_vars(kind, key, |name| self.settings.var(name))
+        {
+            Ok(provider) => provider,
+            Err(err) => {
+                app.notice(format!("The key is saved, but cannot be used yet: {err}"));
+                return Vec::new();
+            }
+        };
+        if provider.default_model().is_none() {
+            // No sensible default model: let the user choose one.
+            app.notice(format!("Choose a {kind} model."));
+            self.open_picker(app);
+            return Vec::new();
+        }
+        self.activate(provider, source, app)
+    }
+
+    /// Saves a key and reports where. Returns where it is now stored, or `None` on failure.
+    fn save_key(&mut self, kind: &str, key: &SecretString, app: &mut App) -> Option<SecretSource> {
+        let source = match self.store.save(kind, key) {
             Ok(saved) => {
                 app.notice(saved_message(kind, &saved));
                 match saved {
@@ -420,21 +467,36 @@ impl AuthController {
             }
             Err(err) => {
                 app.notice(format!("Could not save the key: {err}"));
-                return Vec::new();
+                return None;
             }
         };
         if let Some(warning) = env_override_warning(kind) {
             app.notice(warning);
         }
-        let provider = match Provider::from_key_with_vars(kind, key, |name| self.settings.var(name))
-        {
-            Ok(provider) => provider,
-            Err(err) => {
-                app.notice(format!("The key is saved, but cannot be used yet: {err}"));
-                return Vec::new();
-            }
-        };
-        self.activate(provider, source, app)
+        Some(source)
+    }
+
+    /// Opens the model picker and starts fetching every provider's models.
+    pub fn open_picker(&mut self, app: &mut App) {
+        let current = self.active.as_ref().map(|(label, _)| label.clone());
+        app.picker = Some(Picker::loading(current, app.model.clone()));
+        if let Some(task) = self.picker_task.take() {
+            task.abort();
+        }
+        let providers = resolve_all(&self.store, &self.settings);
+        let results = self.picker_results.clone();
+        self.picker_task = Some(tokio::spawn(async move {
+            let rows = load_rows(providers).await;
+            let _ = results.send(rows).await;
+        }));
+    }
+
+    /// Fills the open picker with the fetched rows.
+    pub fn finish_picker(&mut self, rows: Vec<Row>, app: &mut App) {
+        self.picker_task = None;
+        if let Some(picker) = &mut app.picker {
+            picker.set_rows(rows);
+        }
     }
 
     fn activate(
@@ -522,6 +584,9 @@ impl AuthController {
 impl Drop for AuthController {
     fn drop(&mut self) {
         if let Some(task) = self.login.take() {
+            task.abort();
+        }
+        if let Some(task) = self.picker_task.take() {
             task.abort();
         }
     }

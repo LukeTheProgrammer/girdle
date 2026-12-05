@@ -29,6 +29,8 @@ use crate::text::sanitize;
 const APPROVAL_HEIGHT: u16 = 5;
 /// Height of the login panel in fullscreen mode, borders included.
 const AUTH_HEIGHT: u16 = 7;
+/// The most rows the model picker takes in fullscreen mode, borders included.
+const MAX_PICKER_HEIGHT: u16 = 20;
 
 /// Width of the tool sidebar, border included.
 const SIDEBAR_WIDTH: u16 = 34;
@@ -54,6 +56,8 @@ pub fn draw(frame: &mut Frame, app: &App) {
 
     if app.auth_prompt.is_some() {
         draw_auth(frame, app, live);
+    } else if let Some(picker) = &app.picker {
+        picker.render(frame, live);
     } else if app.approval.is_some() {
         draw_approval(frame, app, live);
     } else {
@@ -84,6 +88,11 @@ pub fn draw_fullscreen(frame: &mut Frame, app: &App) {
     let input_height = input_rows as u16 + 2;
     let panel_height = if app.auth_prompt.is_some() {
         AUTH_HEIGHT
+    } else if let Some(picker) = &app.picker {
+        picker
+            .wanted_height()
+            .clamp(6, MAX_PICKER_HEIGHT)
+            .min(area.height.saturating_sub(input_height + 3))
     } else if app.approval.is_some() {
         APPROVAL_HEIGHT
     } else {
@@ -104,6 +113,8 @@ pub fn draw_fullscreen(frame: &mut Frame, app: &App) {
     draw_conversation(frame, app, conversation);
     if app.auth_prompt.is_some() {
         draw_auth(frame, app, panel);
+    } else if let Some(picker) = &app.picker {
+        picker.render(frame, panel);
     } else if app.approval.is_some() {
         draw_approval(frame, app, panel);
     }
@@ -214,7 +225,9 @@ fn draw_auth(frame: &mut Frame, app: &App, area: Rect) {
                 Line::from("Waiting for the browser… Esc cancels.").dim(),
             ],
         ),
-        AuthPrompt::PasteKey { provider, input } => {
+        AuthPrompt::PasteKey {
+            provider, input, ..
+        } => {
             let label = provider.as_deref().unwrap_or("API");
             let typed = input.text().chars().count();
             let dots = if typed == 0 {
@@ -279,7 +292,9 @@ fn draw_sidebar(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 fn draw_input(frame: &mut Frame, app: &App, layout: &InputLayout, area: Rect) {
-    let status = if let Some(prompt) = &app.auth_prompt {
+    let status = if app.picker.is_some() && app.auth_prompt.is_none() {
+        " choosing a model · Esc cancels ".cyan()
+    } else if let Some(prompt) = &app.auth_prompt {
         match prompt {
             AuthPrompt::BrowserLogin { .. } => " waiting for login · Esc cancels ".cyan(),
             AuthPrompt::PasteKey { .. } => " Enter saves · Esc cancels ".cyan(),
@@ -325,7 +340,7 @@ fn draw_input(frame: &mut Frame, app: &App, layout: &InputLayout, area: Rect) {
     frame.render_widget(Paragraph::new(lines).block(block), area);
 
     // Show the terminal cursor in the input box unless a question or prompt is open.
-    if app.approval.is_none() && app.auth_prompt.is_none() {
+    if app.approval.is_none() && app.auth_prompt.is_none() && app.picker.is_none() {
         let x = inner.x + 2 + cursor_col as u16;
         let y = inner.y + (cursor_row - first) as u16;
         frame.set_cursor_position(Position::new(x.min(inner.right().saturating_sub(1)), y));
@@ -403,6 +418,7 @@ mod tests {
         app.auth_prompt = Some(AuthPrompt::PasteKey {
             provider: Some("openrouter".into()),
             input: crate::input::Input::default(),
+            then_pick: false,
         });
         app.on_paste("sk-or-v1-very-secret");
         let screen = render(&app);

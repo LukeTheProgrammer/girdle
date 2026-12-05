@@ -15,6 +15,64 @@ pub const OPENROUTER_BASE_URL: &str = "https://openrouter.ai/api/v1";
 /// The model used on OpenRouter when `GIRDLE_MODEL` is not set: a free model with tool
 /// calling. Free models come and go; see the README for how to pick another.
 pub const OPENROUTER_DEFAULT_MODEL: &str = "nvidia/nemotron-3-ultra-550b-a55b:free";
+/// Groq's OpenAI-compatible endpoint.
+pub const GROQ_BASE_URL: &str = "https://api.groq.com/openai/v1";
+/// Google's OpenAI-compatible endpoint for the Gemini API.
+pub const GEMINI_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta/openai";
+/// Cerebras's OpenAI-compatible endpoint.
+pub const CEREBRAS_BASE_URL: &str = "https://api.cerebras.ai/v1";
+/// Ollama's OpenAI-compatible endpoint on this machine.
+pub const OLLAMA_BASE_URL: &str = "http://localhost:11434/v1";
+
+/// A provider Girdle knows by name, for listing and picking models.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KnownProvider {
+    pub name: &'static str,
+    /// Whether it needs an API key.
+    pub needs_key: bool,
+    /// Where to get a key, or the software, for messages.
+    pub get_started: &'static str,
+}
+
+/// Every named provider, in the order the model picker lists them. Free options first.
+pub const KNOWN_PROVIDERS: &[KnownProvider] = &[
+    KnownProvider {
+        name: "openrouter",
+        needs_key: true,
+        get_started: "/login, or a key from https://openrouter.ai/keys",
+    },
+    KnownProvider {
+        name: "groq",
+        needs_key: true,
+        get_started: "free key at https://console.groq.com/keys",
+    },
+    KnownProvider {
+        name: "gemini",
+        needs_key: true,
+        get_started: "free key at https://aistudio.google.com/apikey",
+    },
+    KnownProvider {
+        name: "cerebras",
+        needs_key: true,
+        get_started: "key at https://cloud.cerebras.ai",
+    },
+    KnownProvider {
+        name: "ollama",
+        needs_key: false,
+        get_started: "install from https://ollama.com, then `ollama pull <model>`",
+    },
+    KnownProvider {
+        name: "anthropic",
+        needs_key: true,
+        get_started: "key at https://console.anthropic.com",
+    },
+    KnownProvider {
+        name: "openai",
+        needs_key: true,
+        get_started: "key at https://platform.openai.com/api-keys",
+    },
+];
+
 /// The model used on the Anthropic API when `GIRDLE_MODEL` is not set.
 pub const ANTHROPIC_DEFAULT_MODEL: &str = "claude-opus-5-5";
 /// The name OpenRouter shows for requests from Girdle.
@@ -68,7 +126,8 @@ pub enum ProviderError {
     #[error("GIRDLE_PROVIDER=openai-compatible needs GIRDLE_BASE_URL to be set")]
     MissingBaseUrl,
     #[error(
-        "unknown GIRDLE_PROVIDER {0:?}: use anthropic, openrouter, openai or openai-compatible"
+        "unknown GIRDLE_PROVIDER {0:?}: use openrouter, anthropic, openai, groq, gemini, \
+         cerebras, ollama or openai-compatible"
     )]
     Unknown(String),
     #[error("{0}")]
@@ -136,11 +195,16 @@ impl Provider {
         let base_override = var("GIRDLE_BASE_URL");
 
         let kind = if let Some(kind) = var("GIRDLE_PROVIDER") {
-            kind.trim().to_ascii_lowercase()
+            normalize_provider(&kind).unwrap_or_else(|_| kind.trim().to_ascii_lowercase())
         } else if var("OPENROUTER_API_KEY").is_some() {
             "openrouter".to_owned()
         } else if var("ANTHROPIC_API_KEY").is_some() {
             "anthropic".to_owned()
+        } else if let Some(kind) = ["groq", "gemini", "cerebras"]
+            .into_iter()
+            .find(|kind| provider_env_var(kind).is_some_and(|name| var(name).is_some()))
+        {
+            kind.to_owned()
         } else if key_override.is_some() && base_override.is_some() {
             "openai-compatible".to_owned()
         } else if let Some(store) = store {
@@ -164,8 +228,7 @@ impl Provider {
             && let Some((stored, source)) = store.load(&normalized)?
         {
             (Some(stored), source)
-        } else if kind == "openai-compatible" || kind == "openai_compatible" || kind == "compatible"
-        {
+        } else if keyless(&kind) {
             (None, SecretSource::None)
         } else if let Some(var_name) = env_var {
             return Err(ProviderError::MissingKey(kind, var_name));
@@ -220,12 +283,15 @@ impl Provider {
 }
 
 fn provider_env_var(kind: &str) -> Option<&'static str> {
-    match kind {
-        "anthropic" => Some("ANTHROPIC_API_KEY"),
-        "openrouter" => Some("OPENROUTER_API_KEY"),
-        "openai" => Some("OPENAI_API_KEY"),
-        _ => None,
-    }
+    crate::credentials::key_env_var(kind)
+}
+
+/// Whether `kind` works without an API key.
+fn keyless(kind: &str) -> bool {
+    matches!(
+        kind,
+        "openai-compatible" | "openai_compatible" | "compatible" | "ollama"
+    )
 }
 
 fn resolve_from_store(
@@ -296,6 +362,30 @@ fn build_provider(
                 default_model: None,
             }
         }
+        "groq" | "gemini" | "cerebras" => {
+            let base_url = base_override.unwrap_or_else(|| {
+                match kind {
+                    "groq" => GROQ_BASE_URL,
+                    "gemini" => GEMINI_BASE_URL,
+                    _ => CEREBRAS_BASE_URL,
+                }
+                .to_owned()
+            });
+            let env_name = provider_env_var(kind).unwrap_or("GIRDLE_API_KEY");
+            Provider::OpenAi {
+                client: openai::Client::new(base_url, Some(require_key(env_name)?)),
+                label: kind.to_owned(),
+                default_model: None,
+            }
+        }
+        "ollama" => {
+            let base_url = base_override.unwrap_or_else(|| OLLAMA_BASE_URL.to_owned());
+            Provider::OpenAi {
+                client: openai::Client::new(base_url, api_key),
+                label: "ollama".to_owned(),
+                default_model: None,
+            }
+        }
         "openai-compatible" | "openai_compatible" | "compatible" => {
             let base_url = base_override.ok_or(ProviderError::MissingBaseUrl)?;
             // Local servers such as Ollama need no key.
@@ -348,7 +438,7 @@ fn parse_models(body: &str) -> Result<Vec<ModelInfo>, ClientError> {
     #[derive(serde::Deserialize)]
     struct Entry {
         id: String,
-        #[serde(default)]
+        #[serde(default, alias = "context_window")]
         context_length: Option<u64>,
         #[serde(default)]
         supported_parameters: Option<Vec<String>>,
@@ -366,6 +456,63 @@ fn parse_models(body: &str) -> Result<Vec<ModelInfo>, ClientError> {
             context_length: entry.context_length,
         })
         .collect())
+}
+
+/// Words in the ids of models that cannot chat (speech, images, embeddings, moderation).
+const NOT_CHAT: &[&str] = &[
+    "embed",
+    "whisper",
+    "tts",
+    "guard",
+    "transcribe",
+    "moderation",
+    "imagen",
+    "image",
+    "veo",
+    "aqa",
+    "lyria",
+    "audio",
+    "speech",
+    "live",
+];
+
+/// Lists the chat models `provider` serves. For OpenRouter, only free models with tool
+/// calling are listed. Ids are sorted.
+pub async fn list_models(provider: &Provider) -> Result<Vec<ModelInfo>, ClientError> {
+    let (client, label) = match provider {
+        Provider::Anthropic(_) => {
+            return Ok(vec![ModelInfo {
+                id: ANTHROPIC_DEFAULT_MODEL.to_owned(),
+                context_length: None,
+                tools: true,
+                free: false,
+            }]);
+        }
+        Provider::OpenAi { client, label, .. } => (client, label.as_str()),
+    };
+    let body = client.models_json().await?;
+    Ok(filter_models(label, parse_models(&body)?))
+}
+
+/// Keeps the models worth offering for `label` and tidies their ids.
+fn filter_models(label: &str, mut models: Vec<ModelInfo>) -> Vec<ModelInfo> {
+    if label == "openrouter" {
+        models.retain(|model| model.tools && model.free);
+    } else {
+        models.retain(|model| {
+            let id = model.id.to_ascii_lowercase();
+            !NOT_CHAT.iter().any(|word| id.contains(word))
+        });
+    }
+    for model in &mut models {
+        // Gemini lists `models/gemini-...`; requests take the bare name.
+        if let Some(bare) = model.id.strip_prefix("models/") {
+            model.id = bare.to_owned();
+        }
+    }
+    models.sort_by(|a, b| a.id.cmp(&b.id));
+    models.dedup_by(|a, b| a.id == b.id);
+    models
 }
 
 /// The events of one streamed reply, from either API.
@@ -502,6 +649,72 @@ mod tests {
                     free: false,
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn model_lists_are_filtered_per_provider() {
+        let models = |ids: &[&str]| {
+            ids.iter()
+                .map(|id| ModelInfo {
+                    id: (*id).into(),
+                    context_length: None,
+                    tools: id.contains("tools"),
+                    free: id.ends_with(":free"),
+                })
+                .collect::<Vec<_>>()
+        };
+        let ids = |list: Vec<ModelInfo>| list.into_iter().map(|m| m.id).collect::<Vec<_>>();
+
+        assert_eq!(
+            ids(filter_models(
+                "openrouter",
+                models(&["a/tools:free", "b/tools", "c:free"])
+            )),
+            vec!["a/tools:free"]
+        );
+        assert_eq!(
+            ids(filter_models(
+                "groq",
+                models(&[
+                    "whisper-large-v3",
+                    "llama-x",
+                    "meta-llama/llama-guard-4",
+                    "gpt-oss"
+                ])
+            )),
+            vec!["gpt-oss", "llama-x"]
+        );
+        assert_eq!(
+            ids(filter_models(
+                "gemini",
+                models(&["models/gemini-flash", "models/text-embedding-004"])
+            )),
+            vec!["gemini-flash"]
+        );
+    }
+
+    #[test]
+    fn named_free_providers_resolve_with_their_urls() {
+        let provider = pick(&[("GIRDLE_PROVIDER", "groq"), ("GROQ_API_KEY", "gsk_x")]).unwrap();
+        assert_eq!(provider.label(), "groq");
+        assert_eq!(base_url(&provider), GROQ_BASE_URL);
+
+        let provider = pick(&[("GEMINI_API_KEY", "AIza")]).unwrap();
+        assert_eq!(provider.label(), "gemini");
+        assert_eq!(base_url(&provider), GEMINI_BASE_URL);
+
+        // Ollama runs locally and needs no key.
+        let provider = pick(&[("GIRDLE_PROVIDER", "ollama")]).unwrap();
+        assert_eq!(base_url(&provider), OLLAMA_BASE_URL);
+        assert!(provider.secret().is_none());
+
+        assert_eq!(
+            pick(&[("GIRDLE_PROVIDER", "cerebras")]).err(),
+            Some(ProviderError::MissingKey(
+                "cerebras".into(),
+                "CEREBRAS_API_KEY"
+            ))
         );
     }
 

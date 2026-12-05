@@ -64,6 +64,24 @@ impl Client {
         self.api_key.as_ref()
     }
 
+    /// Fetches `GET /models`, the list of models the API serves, as raw JSON.
+    pub async fn models_json(&self) -> Result<String, ClientError> {
+        let mut http = self.http.get(format!("{}/models", self.base_url));
+        if let Some(key) = &self.api_key {
+            http = http.bearer_auth(key.expose());
+        }
+        for (name, value) in &self.headers {
+            http = http.header(name, value);
+        }
+        let response = http.send().await?;
+        let status = response.status();
+        let body = response.text().await?;
+        if !status.is_success() {
+            return Err(api_error_from_body(status, &body));
+        }
+        Ok(body)
+    }
+
     /// Sends a streaming request. Returns once the response headers arrive.
     pub async fn stream(&self, request: &MessagesRequest<'_>) -> Result<ChatStream, ClientError> {
         let mut http = self

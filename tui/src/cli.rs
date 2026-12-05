@@ -3,7 +3,7 @@
 pub const USAGE: &str = "\
 Usage: girdle [options]
        girdle auth <login | set [<provider>] [--stdin] | status | delete [<provider>]>
-       girdle model [set <model> [--provider <name>] | unset | list [--all]]
+       girdle model [show | set <model> [--provider <name>] | unset | list [--all]]
 
 Options:
   -c, --continue        Continue the latest session started in this directory
@@ -11,8 +11,8 @@ Options:
       --sessions        List saved sessions and exit
       --no-save         Do not save this session
   -m, --model <id>      Use this model for this run
-  -p, --provider <name> Use this provider for this run: openrouter, anthropic, openai or
-                        openai-compatible
+  -p, --provider <name> Use this provider for this run: openrouter, groq, gemini,
+                        cerebras, ollama, anthropic, openai or openai-compatible
       --inline          Use the bottom of the terminal instead of the full screen, and
                         print finished messages into the normal scrollback
   -h, --help            Show this help
@@ -24,7 +24,9 @@ Auth subcommands:
   auth delete [prov]    Delete stored credentials (for one provider, or all)
 
 Model subcommands:
-  model                 Show the model and provider Girdle will use, and why
+  model                 Choose a model from every provider with the arrow keys, and save
+                        it as the default
+  model show            Show the model and provider Girdle will use, and why
   model set <model>     Save the default model in ~/.girdle/settings.json
     [--provider <name>] ...and the default provider
   model unset           Remove the saved default model and provider
@@ -38,7 +40,10 @@ Environment (overrides stored credentials and the settings file):
   OPENROUTER_API_KEY    Use OpenRouter (the default when set)
   ANTHROPIC_API_KEY     Use the Anthropic API (when no OpenRouter key is set)
   OPENAI_API_KEY        Use OpenAI (when GIRDLE_PROVIDER=openai)
-  GIRDLE_PROVIDER       openrouter, anthropic, openai or openai-compatible
+  GROQ_API_KEY, GEMINI_API_KEY, CEREBRAS_API_KEY
+                        Keys for those providers
+  GIRDLE_PROVIDER       openrouter, groq, gemini, cerebras, ollama, anthropic, openai or
+                        openai-compatible
   GIRDLE_BASE_URL       API base URL, e.g. http://localhost:11434/v1 for Ollama
   GIRDLE_API_KEY        API key, overriding the provider's own variable
   GIRDLE_MODEL          Model id (default: the provider's default)
@@ -83,6 +88,8 @@ impl Default for RunOptions {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModelCommand {
+    /// Choose interactively.
+    Pick,
     Show,
     Set {
         model: String,
@@ -164,7 +171,7 @@ fn expect_end(mut args: impl Iterator<Item = String>, command: &str) -> Result<(
 
 fn parse_model(mut args: impl Iterator<Item = String>) -> Result<Command, String> {
     let Some(sub) = args.next() else {
-        return Ok(Command::Model(ModelCommand::Show));
+        return Ok(Command::Model(ModelCommand::Pick));
     };
     match sub.as_str() {
         "-h" | "--help" => Ok(Command::Help),
@@ -208,7 +215,7 @@ fn parse_model(mut args: impl Iterator<Item = String>) -> Result<Command, String
             Ok(Command::Model(ModelCommand::Set { model, provider }))
         }
         other => Err(format!(
-            "unknown model subcommand `{other}`: use set, unset or list"
+            "unknown model subcommand `{other}`: use show, set, unset or list"
         )),
     }
 }
@@ -319,6 +326,10 @@ mod tests {
         assert!(parse_args(&["--model"]).is_err());
         assert_eq!(
             parse_args(&["model"]),
+            Ok(Command::Model(ModelCommand::Pick))
+        );
+        assert_eq!(
+            parse_args(&["model", "show"]),
             Ok(Command::Model(ModelCommand::Show))
         );
         assert_eq!(

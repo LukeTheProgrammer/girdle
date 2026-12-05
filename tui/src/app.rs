@@ -11,6 +11,7 @@ use girdle_core::{AgentEvent, SecretString, ToolCallId};
 
 use crate::history::HistoryCell;
 use crate::input::Input;
+use crate::picker::{Outcome, Picker};
 
 const COMPACTED: &str =
     "Earlier messages were summarized to keep the conversation within the context window.";
@@ -31,6 +32,8 @@ pub enum Action {
     SaveApiKey {
         provider: Option<String>,
         key: SecretString,
+        /// Open the model picker afterwards, instead of switching to the provider.
+        then_pick: bool,
     },
     /// Show configured providers and storage backends.
     AuthStatus,
@@ -42,6 +45,13 @@ pub enum Action {
     SetModel {
         model: String,
         provider: Option<String>,
+    },
+    /// Open the model picker.
+    OpenModelPicker,
+    /// A model chosen in the picker: switch to it and save it as the default.
+    PickModel {
+        provider: String,
+        model: String,
     },
     Quit,
 }
@@ -55,6 +65,8 @@ pub enum AuthPrompt {
     PasteKey {
         provider: Option<String>,
         input: Input,
+        /// Open the model picker once the key is saved.
+        then_pick: bool,
     },
 }
 
@@ -93,6 +105,8 @@ pub struct App {
     pub activity: Vec<ToolActivity>,
     pub approval: Option<Approval>,
     pub auth_prompt: Option<AuthPrompt>,
+    /// The model picker, while it is open.
+    pub picker: Option<Picker>,
     /// True while the agent is working on a turn.
     pub busy: bool,
     /// Finished cells waiting to be written to the scrollback.
@@ -103,6 +117,15 @@ pub struct App {
     pub scroll: Option<usize>,
     /// The largest useful `scroll`, as of the last draw.
     pub max_scroll: Cell<usize>,
+}
+
+/// Whether an error message reports a rate limit or exhausted quota.
+fn is_rate_limit(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("429")
+        || lower.contains("rate limit")
+        || lower.contains("rate-limit")
+        || lower.contains("quota")
 }
 
 /// Rows moved by Page Up and Page Down.
@@ -118,6 +141,7 @@ impl App {
             activity: Vec::new(),
             approval: None,
             auth_prompt: None,
+            picker: None,
             busy: false,
             history: Vec::new(),
             log: Vec::new(),
@@ -233,7 +257,14 @@ impl App {
             }
             AgentEvent::Error(message) => {
                 self.finish_live();
+                let rate_limited = is_rate_limit(&message);
                 self.history.push(HistoryCell::Error(message));
+                if rate_limited {
+                    self.notice(
+                        "This model or provider is rate-limited. Type /model to switch to another \
+                         one.",
+                    );
+                }
                 self.approval = None;
                 self.busy = false;
             }
@@ -248,6 +279,27 @@ impl App {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if self.auth_prompt.is_some() {
             return self.on_auth_key(key, ctrl);
+        }
+        if let Some(picker) = &mut self.picker {
+            return match picker.on_key(key)? {
+                Outcome::Use { provider, model } => {
+                    self.picker = None;
+                    Some(Action::PickModel { provider, model })
+                }
+                Outcome::AddKey { provider } => {
+                    self.picker = None;
+                    self.auth_prompt = Some(AuthPrompt::PasteKey {
+                        provider: Some(provider),
+                        input: Input::default(),
+                        then_pick: true,
+                    });
+                    None
+                }
+                Outcome::Cancel => {
+                    self.picker = None;
+                    None
+                }
+            };
         }
 
         match key.code {
@@ -367,7 +419,12 @@ impl App {
                 }
                 None
             }
-            Some(AuthPrompt::PasteKey { provider, input }) => {
+            Some(AuthPrompt::PasteKey {
+                provider,
+                input,
+                then_pick,
+            }) => {
+                let then_pick = *then_pick;
                 if cancel {
                     let _ = input.take();
                     self.auth_prompt = None;
@@ -387,6 +444,7 @@ impl App {
                             Some(Action::SaveApiKey {
                                 provider,
                                 key: SecretString::new(trimmed),
+                                then_pick,
                             })
                         }
                     }
@@ -471,6 +529,7 @@ impl App {
                     self.auth_prompt = Some(AuthPrompt::PasteKey {
                         provider: None,
                         input: Input::default(),
+                        then_pick: false,
                     });
                     Some(None)
                 }
@@ -479,6 +538,7 @@ impl App {
                     self.auth_prompt = Some(AuthPrompt::PasteKey {
                         provider: Some(provider.to_owned()),
                         input: Input::default(),
+                        then_pick: false,
                     });
                     Some(None)
                 }
@@ -503,11 +563,7 @@ impl App {
                     model: model.to_owned(),
                     provider: provider.map(str::to_owned),
                 })),
-                (None, _, _) => {
-                    self.notice(format!("Current model: {}", self.model));
-                    self.notice("Usage: /model <model> [provider]");
-                    Some(None)
-                }
+                (None, _, _) => Some(Some(Action::OpenModelPicker)),
                 (Some(_), _, Some(_)) => {
                     self.notice("Usage: /model <model> [provider]");
                     Some(None)
@@ -768,12 +824,10 @@ mod tests {
     fn slash_model_shows_current_model_and_changes_it() {
         let mut app = App::new("old-model");
         type_text(&mut app, "/model");
-        assert_eq!(app.on_key(press(KeyCode::Enter)), None);
-        // Check the notices show current model and usage
-        let notices = app.take_history();
-        assert_eq!(notices.len(), 2);
-        assert!(matches!(notices[0], HistoryCell::Notice(ref s) if s.contains("old-model")));
-        assert!(matches!(notices[1], HistoryCell::Notice(ref s) if s.contains("Usage")));
+        assert_eq!(
+            app.on_key(press(KeyCode::Enter)),
+            Some(Action::OpenModelPicker)
+        );
 
         // Change the model
         type_text(&mut app, "/model new-model");
@@ -797,6 +851,34 @@ mod tests {
             app.take_history().as_slice(),
             [HistoryCell::Notice(s)] if s.contains("Usage")
         ));
+    }
+
+    #[test]
+    fn picker_choice_becomes_an_action_and_add_key_asks_for_the_key() {
+        let mut app = App::new("m");
+        let mut picker = Picker::loading(None, "m");
+        picker.set_rows(vec![crate::picker::Row::AddKey {
+            provider: "groq".into(),
+            hint: "free key".into(),
+        }]);
+        app.picker = Some(picker);
+        assert_eq!(app.on_key(press(KeyCode::Enter)), None);
+        assert!(app.picker.is_none());
+        assert!(matches!(
+            app.auth_prompt,
+            Some(AuthPrompt::PasteKey { ref provider, then_pick: true, .. })
+                if provider.as_deref() == Some("groq")
+        ));
+    }
+
+    #[test]
+    fn rate_limit_errors_suggest_switching_models() {
+        let mut app = App::new("m");
+        app.on_agent_event(AgentEvent::Error(
+            "API error (http_429): Rate limit exceeded: free-models-per-day".into(),
+        ));
+        let cells = app.take_history();
+        assert!(matches!(cells.last(), Some(HistoryCell::Notice(s)) if s.contains("/model")));
     }
 
     #[test]
@@ -854,6 +936,7 @@ mod tests {
             Some(Action::SaveApiKey {
                 provider: Some("anthropic".into()),
                 key: SecretString::new("sk-ant-secret"),
+                then_pick: false,
             })
         );
         assert!(app.auth_prompt.is_none());

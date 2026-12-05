@@ -22,6 +22,9 @@ pub const SCRUBBED_ENV_VARS: &[&str] = &[
     "OPENROUTER_API_KEY",
     "ANTHROPIC_API_KEY",
     "OPENAI_API_KEY",
+    "GROQ_API_KEY",
+    "GEMINI_API_KEY",
+    "CEREBRAS_API_KEY",
     "GIRDLE_API_KEY",
 ];
 
