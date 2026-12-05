@@ -67,7 +67,7 @@ Environment (overrides stored credentials and the settings file):
   GIRDLE_MAX_TOKENS     Longest reply, in tokens
   GIRDLE_EFFORT         low, medium, high, xhigh or max (default high)
   GIRDLE_COMPACT_AT     Input tokens at which older context is summarized (default 150000)
-  GIRDLE_HOME           Where sessions and fallback credentials live (default ~/.local/share/girdle)
+  GIRDLE_KEYRING        Set to `file` to keep keys in a private file, not the OS keyring
   GIRDLE_SETTINGS       Settings file (default ~/.girdle/settings.json)";
 
 #[derive(Debug, Clone, PartialEq, Eq)]

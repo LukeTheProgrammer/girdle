@@ -6,9 +6,13 @@ A coding-agent harness with a terminal UI, written in Rust.
 
 - `core/` (`girdle-core`): the model clients (`anthropic` for the Messages API, `openai` for
   OpenAI-compatible chat completions, picked by `provider`), the agent loop (`agent`), the
-  `Tool` trait and the built-in tools (`tools`: read, write, edit, bash). No UI code.
+  `Tool` trait and the built-in tools (`tools`: read, write, edit, bash), settings and
+  environments (`settings`), key storage (`credentials`), the bash fence (`sandbox`) and
+  rate-limit records (`usage`). No UI code.
 - `tui/` (`girdle-tui`, binary `girdle`): the Ratatui front end. `app` holds the state and
-  key handling, `ui` draws the viewport, `history` formats finished messages.
+  key handling, `ui` draws the viewport, `history` formats finished messages, `envs`,
+  `auth` and `model` run the `girdle env`, `auth` and `model` commands, and `picker` is the
+  model picker.
 
 The agent runs on its own tokio task. The front end sends `UserCommand`s to it and receives
 `AgentEvent`s back over `tokio::sync::mpsc` channels, so the two never share state.
@@ -41,8 +45,9 @@ conversation; sending a message jumps back to the end. Enter sends; Alt+Enter (o
 Shift+Enter, where the terminal reports it) starts a new line, and pasted text keeps its line
 breaks. Esc or Ctrl-C stops the current turn, including a running command; Ctrl-C when idle
 clears the input, then quits. Before every write, edit and bash call it asks `Allow this?`:
-press `y` to allow, `n` or Esc to deny. Read runs without asking inside the working
-directory, and asks for files outside it.
+press `y` to allow, `n` or Esc to deny. Read runs without asking. The file tools only work
+inside the folders the [environment](#environments) may use, and bash commands are fenced
+in to them.
 
 Commands start with `/`. As soon as you type `/`, a list above the input box shows the
 matching commands with a short description; ↑/↓ choose, Tab or Enter completes, Esc hides
@@ -68,9 +73,10 @@ into the terminal's normal scrollback, where they stay after Girdle exits.
 
 ### Sessions
 
-Every conversation is saved as it happens, one JSON Lines file per session in
-`~/.local/share/girdle/sessions` (or `$GIRDLE_HOME/sessions`). Each line is one message, and
-lines are only ever appended.
+Every conversation is saved as it happens, one JSON Lines file per session in the
+environment's folder, `~/.girdle/environments/<name>/sessions`. Each line is one message,
+and lines are only ever appended. `--sessions`, `--continue` and `--resume` only see the
+sessions of the environment in use.
 
 ```sh
 girdle --sessions            # list saved sessions, newest first
@@ -113,24 +119,27 @@ girdle auth status
 girdle auth delete [provider]
 ```
 
-Keys are stored in the OS keyring (Secret Service on Linux, Keychain on macOS, Credential
-Manager on Windows) under the service name `girdle`. If no keyring is available, for example
-on a headless server, they go to `~/.local/share/girdle/credentials.json` (or
-`$GIRDLE_HOME/credentials.json`) instead, created readable by you only; Girdle refuses to
-read that file if its permissions are looser.
+Keys belong to an [environment](#environments): `/auth` and `girdle auth` store them for
+the environment in use (`girdle auth set --env work groq` for another). They are stored in
+the OS keyring (Secret Service on Linux, Keychain on macOS, Credential Manager on Windows)
+under the service name `girdle`, as `<environment>:<provider>`. If no keyring is available,
+for example on a headless server, or with `GIRDLE_KEYRING=file`, they go to
+`~/.girdle/environments/<name>/credentials.json` instead, created readable by you only;
+Girdle refuses to read that file if its permissions are looser.
 
 Keys never enter the conversation, the transcript or the session files. Girdle also keeps
 them away from the model: the `bash` tool runs without the provider key variables in its
 environment, the file tools refuse to touch Girdle's credential files and other well-known
-secret locations (`~/.ssh`, `~/.aws`, `~/.gnupg`, ...), reading a file outside the working
-directory asks for approval, and any copy of an active key in tool output or error messages
-is replaced with `[REDACTED]`.
+secret locations (`~/.ssh`, `~/.aws`, `~/.gnupg`, ...) and anything outside the
+environment's folders, bash commands are fenced in (see [Environments](#environments)), and
+any copy of an active key in tool output or error messages is replaced with `[REDACTED]`.
 
 ### Environment variables
 
-Keys in environment variables still work, and they win over stored keys:
-`OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GROQ_API_KEY`,
-`GEMINI_API_KEY`, `CEREBRAS_API_KEY`, or `GIRDLE_API_KEY` for any provider. Girdle no longer reads `.env` files. If you used to load a `.env` from your shell
+Keys in environment variables still work in the default environment, where they win over
+stored keys: `OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GROQ_API_KEY`,
+`GEMINI_API_KEY`, `CEREBRAS_API_KEY`, or `GIRDLE_API_KEY` for any provider. Other
+environments ignore them, so a key from your shell never reaches the wrong account. Girdle no longer reads `.env` files. If you used to load a `.env` from your shell
 profile, move the key into the keyring and drop that line:
 
 ```sh
@@ -227,8 +236,8 @@ So when one platform runs out, `/model`, ← and a few keys move you to the next
 
 ### Usage and rate limits
 
-Girdle remembers what platforms say about their limits, in `~/.girdle/usage.json` (next to
-the settings file), and the picker shows it:
+Girdle remembers what platforms say about their limits, per environment (limits belong to an
+account), in `~/.girdle/environments/<name>/usage.json`, and the picker shows it:
 
 - When a request is refused for a rate limit or quota (HTTP 429), the model is marked
   `⚠ rate-limited · 2m`, or the whole platform `⚠ 6h` for OpenRouter's daily free-model cap.
@@ -256,6 +265,69 @@ girdle --model <model> [--provider <name>]     # this run only
 
 `/model <model> [provider]` switches for the current session only, without saving.
 
+## Environments
+
+An environment is a walled-off setup: its own API keys (its own accounts at the same
+providers), settings, saved sessions, usage record, allowed folders and bash variables. Use
+one per client, company or project group, for example `authentech` and `stenovate`. They are
+not tied to folders: any project can be opened in any environment that is allowed there.
+
+There is always a default environment; `--env <name>` (or `-e`) picks another for any
+command, and the input box title shows the one in use (`girdle · stenovate · model`).
+
+```sh
+girdle env list                          # * marks the default
+girdle env create stenovate
+girdle env default stenovate             # make it the default
+girdle auth set --env stenovate groq     # its own keys
+girdle --env stenovate                   # run in it
+girdle env show --env stenovate          # folders, variables, secrets, settings
+girdle env rename stenovate steno        # keys, sessions and usage move with it
+girdle env delete steno                  # asks first; --yes to skip
+```
+
+### Folders
+
+An environment may only work in its folders (subfolders included). Starting Girdle in any
+other folder asks whether to allow it; `girdle env allow [dir]` does the same ahead of time,
+and `girdle env disallow <dir>` takes a folder away. One environment's folders never affect
+another's.
+
+Inside an environment, read, write and edit refuse anything outside its folders (symlinks
+are followed before checking). Bash commands run inside a fence: on Linux, Girdle uses
+[Landlock](https://landlock.io), a kernel feature, so the command and everything it starts
+can only write to the environment's folders, `/tmp`, `/dev` and common tool caches
+(`~/.cargo`, `~/.rustup`, `~/.npm`, `~/.cache`, ...), and only read those plus system folders
+(`/usr`, `/etc`, ...) and a few tool locations (`~/.gitconfig`, `~/.local/bin`, `~/.nvm`).
+Everything else, including `~/.ssh`, `~/.aws` and `~/.girdle`, is closed. Add more with
+`sandbox_paths`. The fence only applies to the commands Girdle runs, not to Girdle or the
+rest of your system, and needs nothing installed. Where Landlock is missing (macOS,
+Windows, old kernels), commands run unfenced, still starting in the environment's folder and
+still needing your approval, and Girdle says so when it starts.
+
+Because `~/.ssh` is closed, commands that need it (such as `git push` over SSH) do not work
+inside the fence; run them yourself.
+
+### Bash variables and secrets
+
+```sh
+girdle env var set AWS_PROFILE stenovate        # plain variables, kept in settings.json
+girdle env var unset AWS_PROFILE
+girdle env secret set GH_TOKEN                   # masked prompt; kept in the keyring
+girdle env secret list
+girdle env secret delete GH_TOKEN
+```
+
+Bash commands in the environment get these variables, and still never get the provider
+keys. Secret values are hidden from tool output and errors, like API keys.
+
+### Your setup before environments
+
+The first time this version runs, it creates a `default` environment and moves your keys,
+saved sessions (from `~/.local/share/girdle/sessions`) and usage record into it. Rename it
+with `girdle env rename default <name>`. It has no folders yet, so the first start in each
+project asks to allow it.
+
 ## Settings file
 
 `~/.girdle/settings.json` (or the file `GIRDLE_SETTINGS` names) holds your defaults. Every
@@ -269,11 +341,29 @@ field is optional:
   "max_tokens": 32000,
   "effort": "high",
   "compact_at": 150000,
-  "app_url": "https://example.com/your-app"
+  "app_url": "https://example.com/your-app",
+  "default_environment": "authentech",
+  "environments": [
+    { "name": "authentech", "folders": ["~/Dev/authentech"] },
+    {
+      "name": "stenovate",
+      "folders": ["~/Dev/stenovate"],
+      "provider": "groq",
+      "model": "llama-3.3-70b-versatile",
+      "env": { "AWS_PROFILE": "stenovate" },
+      "secrets": ["GH_TOKEN"],
+      "sandbox_paths": ["~/.composer"]
+    }
+  ]
 }
 ```
 
-Each field matches the environment variable of the same name in [All settings](#all-settings) (`model` is
+An environment's `provider`, `model`, `base_url`, `max_tokens`, `effort`, `compact_at` and
+`app_url` override the top-level ones. `secrets` lists names only; the values are in the
+keyring. Choosing a model with `girdle model` or `/model` saves it to the environment in
+use.
+
+Each top-level setting matches the environment variable of the same name in [All settings](#all-settings) (`model` is
 `GIRDLE_MODEL`, and so on). Command-line options win over environment variables, which win
 over the file. Unknown fields are an error, so a typo does not go unnoticed. API keys never go
 in this file; use `girdle auth` or environment variables. The file tools refuse to read or
@@ -289,8 +379,10 @@ change `~/.girdle`, since its settings decide where your key is sent.
 - `GIRDLE_EFFORT`: `low`, `medium`, `high`, `xhigh` or `max` (default `high`; Anthropic only)
 - `GIRDLE_COMPACT_AT`: input tokens at which older context is summarized (default 150000,
   minimum 50000)
-- `GIRDLE_HOME`: where sessions are saved (default `~/.local/share/girdle`)
-- `GIRDLE_SETTINGS`: the settings file (default `~/.girdle/settings.json`)
+- `GIRDLE_SETTINGS`: the settings file (default `~/.girdle/settings.json`); environments
+  keep their files in `environments/` next to it
+- `GIRDLE_KEYRING=file`: keep keys in the environment's private file instead of the OS
+  keyring
 - `ANTHROPIC_BASE_URL`: API base URL (default `https://api.anthropic.com`)
 
 ## Check
