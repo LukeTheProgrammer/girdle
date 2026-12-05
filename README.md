@@ -13,13 +13,24 @@ A coding-agent harness with a terminal UI, written in Rust.
 The agent runs on its own tokio task. The front end sends `UserCommand`s to it and receives
 `AgentEvent`s back over `tokio::sync::mpsc` channels, so the two never share state.
 
+## Install
+
+```sh
+cargo install --path tui --root ~/.local
+```
+
+This builds a release binary at `~/.local/bin/girdle`; make sure `~/.local/bin` is on your
+`PATH`. Run the same command again to update after pulling changes. To run from the source
+tree without installing, use `cargo run -p girdle-tui`.
+
+Girdle needs an API key for a model provider; see [Providers](#providers) and
+[Where to put the key](#where-to-put-the-key).
+
 ## Run
 
 ```sh
-cargo run -p girdle-tui
+girdle
 ```
-
-Girdle needs an API key for a model provider; see [Providers](#providers).
 
 Girdle uses an inline viewport: the bottom 12 rows of the terminal show the streaming reply,
 a tool sidebar and the input box, and finished messages are printed above it into normal
@@ -58,6 +69,27 @@ Girdle talks to either the Anthropic Messages API or any OpenAI-compatible chat-
 API (OpenRouter, OpenAI, Groq, Gemini's OpenAI endpoint, Ollama, ...). Settings come from the
 environment, or from a `.env` file in the current directory or a parent; variables already
 set in the environment win over the file. `.env` is in `.gitignore`: never commit it.
+
+### Where to put the key
+
+A `.env` is only found in the directory Girdle starts in or a parent, so a key kept in the
+repository works only when you run Girdle there. To use `girdle` in any project, keep the
+settings in one private file and load it from your shell:
+
+```sh
+mkdir -p ~/.config/girdle
+$EDITOR ~/.config/girdle/.env      # e.g. OPENROUTER_API_KEY=sk-or-v1-your-key-here
+chmod 600 ~/.config/girdle/.env
+```
+
+Then add this line to `~/.bashrc` (or your shell's equivalent) and open a new shell:
+
+```sh
+[ -f ~/.config/girdle/.env ] && { set -a; . ~/.config/girdle/.env; set +a; }
+```
+
+`set -a` exports every variable the file sets, so the lines need no `export` prefix. The key
+is then in the environment of every program started from that shell, not only Girdle.
 
 The provider is picked like this:
 
