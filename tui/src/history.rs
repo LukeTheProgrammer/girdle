@@ -7,6 +7,8 @@
 use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span};
 
+use crate::text::sanitize;
+
 /// How many lines of a tool's output are shown in the scrollback.
 const TOOL_OUTPUT_LINES: usize = 5;
 
@@ -24,14 +26,16 @@ pub enum HistoryCell {
     },
     /// A turn that ended with an error.
     Error(String),
+    /// A short note, such as a cancelled turn.
+    Notice(String),
 }
 
 impl HistoryCell {
     /// The cell as styled lines, ending with a blank line to separate it from the next one.
     pub fn to_lines(&self) -> Vec<Line<'static>> {
-        let mut lines = match self {
+        let mut lines = match self.sanitized() {
             HistoryCell::User(text) => {
-                prefixed(text, Span::from("› ").cyan().bold(), Style::new().bold())
+                prefixed(&text, Span::from("› ").cyan().bold(), Style::new().bold())
             }
             HistoryCell::Assistant(text) => text
                 .lines()
@@ -41,13 +45,33 @@ impl HistoryCell {
                 summary,
                 output,
                 is_error,
-            } => tool_lines(summary, output, *is_error),
+            } => tool_lines(&summary, &output, is_error),
+            HistoryCell::Notice(text) => vec![Line::from(text).dim().italic()],
             HistoryCell::Error(message) => {
-                prefixed(message, Span::from("✗ ").red().bold(), Style::new().red())
+                prefixed(&message, Span::from("✗ ").red().bold(), Style::new().red())
             }
         };
         lines.push(Line::default());
         lines
+    }
+
+    /// A copy with escape codes and control characters removed from every text field.
+    fn sanitized(&self) -> HistoryCell {
+        match self {
+            HistoryCell::User(text) => HistoryCell::User(sanitize(text)),
+            HistoryCell::Assistant(text) => HistoryCell::Assistant(sanitize(text)),
+            HistoryCell::Tool {
+                summary,
+                output,
+                is_error,
+            } => HistoryCell::Tool {
+                summary: sanitize(summary),
+                output: sanitize(output),
+                is_error: *is_error,
+            },
+            HistoryCell::Error(text) => HistoryCell::Error(sanitize(text)),
+            HistoryCell::Notice(text) => HistoryCell::Notice(sanitize(text)),
+        }
     }
 }
 
@@ -118,6 +142,16 @@ mod tests {
             output,
             is_error: false,
         }));
+    }
+
+    #[test]
+    fn tool_output_escape_codes_are_removed() {
+        let cell = HistoryCell::Tool {
+            summary: "$ cargo build".into(),
+            output: "\x1b[1m\x1b[32m   Compiling\x1b[0m girdle\r\x1b[K    Finished".into(),
+            is_error: false,
+        };
+        assert_eq!(plain(&cell), "● $ cargo build\n  │     Finished\n");
     }
 
     #[test]

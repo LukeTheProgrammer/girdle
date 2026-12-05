@@ -15,6 +15,8 @@ pub enum Action {
     Submit(String),
     Approve(ToolCallId),
     Deny(ToolCallId),
+    /// Stop the current turn.
+    Cancel,
     Quit,
 }
 
@@ -115,6 +117,12 @@ impl App {
                 self.finish_live();
                 self.busy = false;
             }
+            AgentEvent::TurnCancelled => {
+                self.finish_live();
+                self.history.push(HistoryCell::Notice("Cancelled.".into()));
+                self.approval = None;
+                self.busy = false;
+            }
             AgentEvent::Error(message) => {
                 self.finish_live();
                 self.history.push(HistoryCell::Error(message));
@@ -131,7 +139,17 @@ impl App {
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
-            KeyCode::Char('c') if ctrl => return Some(Action::Quit),
+            // Ctrl-C stops the current turn, else clears the input, else quits.
+            KeyCode::Char('c') if ctrl => {
+                if self.busy {
+                    return self.cancel();
+                }
+                if !self.input.is_empty() {
+                    self.input.take();
+                    return None;
+                }
+                return Some(Action::Quit);
+            }
             KeyCode::Char('d') if ctrl && self.input.is_empty() => return Some(Action::Quit),
             _ => {}
         }
@@ -153,6 +171,16 @@ impl App {
         }
 
         match key.code {
+            KeyCode::Esc if self.busy => self.cancel(),
+            // Alt+Enter or Shift+Enter starts a new line; Enter alone sends.
+            KeyCode::Enter
+                if key
+                    .modifiers
+                    .intersects(KeyModifiers::ALT | KeyModifiers::SHIFT) =>
+            {
+                self.input.insert('\n');
+                None
+            }
             KeyCode::Enter => self.submit(),
             KeyCode::Char(c) if !ctrl => {
                 self.input.insert(c);
@@ -184,6 +212,20 @@ impl App {
             }
             _ => None,
         }
+    }
+
+    /// Handles text pasted into the terminal (bracketed paste), line breaks included.
+    pub fn on_paste(&mut self, text: &str) {
+        if self.approval.is_none() {
+            self.input.insert_str(text);
+        }
+    }
+
+    /// Asks the agent to stop the current turn. The prompt closes at once; the turn ends
+    /// when the agent confirms with `TurnCancelled`.
+    fn cancel(&mut self) -> Option<Action> {
+        self.approval = None;
+        Some(Action::Cancel)
     }
 
     /// Sends the input as a message, unless it is empty or a turn is already running.
@@ -343,10 +385,60 @@ mod tests {
         assert_eq!(app.take_history(), vec![HistoryCell::Error("boom".into())]);
     }
 
+    fn ctrl(c: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
+    }
+
     #[test]
-    fn ctrl_c_quits() {
+    fn ctrl_c_cancels_then_clears_then_quits() {
         let mut app = App::new("m");
-        let key = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
-        assert_eq!(app.on_key(key), Some(Action::Quit));
+        app.busy = true;
+        type_text(&mut app, "draft");
+        assert_eq!(app.on_key(ctrl('c')), Some(Action::Cancel));
+
+        app.on_agent_event(AgentEvent::TurnCancelled);
+        assert!(!app.busy);
+        assert_eq!(
+            app.take_history(),
+            vec![HistoryCell::Notice("Cancelled.".into())]
+        );
+
+        assert_eq!(app.on_key(ctrl('c')), None);
+        assert!(app.input.is_empty());
+        assert_eq!(app.on_key(ctrl('c')), Some(Action::Quit));
+    }
+
+    #[test]
+    fn escape_cancels_a_running_turn() {
+        let mut app = App::new("m");
+        assert_eq!(app.on_key(press(KeyCode::Esc)), None);
+        app.busy = true;
+        assert_eq!(app.on_key(press(KeyCode::Esc)), Some(Action::Cancel));
+    }
+
+    #[test]
+    fn ctrl_c_during_approval_cancels_the_turn() {
+        let mut app = App::new("m");
+        app.busy = true;
+        app.on_agent_event(tool_start("t1"));
+        app.on_agent_event(AgentEvent::ApprovalNeeded {
+            id: "t1".into(),
+            name: "bash".into(),
+            summary: "$ ls".into(),
+        });
+        assert_eq!(app.on_key(ctrl('c')), Some(Action::Cancel));
+        assert_eq!(app.approval, None);
+    }
+
+    #[test]
+    fn paste_and_alt_enter_make_multi_line_messages() {
+        let mut app = App::new("m");
+        app.on_paste("line one\rline two");
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
+        type_text(&mut app, "three");
+        assert_eq!(
+            app.on_key(press(KeyCode::Enter)),
+            Some(Action::Submit("line one\nline two\nthree".into()))
+        );
     }
 }

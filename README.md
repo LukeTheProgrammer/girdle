@@ -21,7 +21,9 @@ cargo run -p girdle-tui
 
 Girdle uses an inline viewport: the bottom 12 rows of the terminal show the streaming reply,
 a tool sidebar and the input box, and finished messages are printed above it into normal
-scrollback. Enter sends, Ctrl-C quits. Before every write, edit and bash call it asks
+scrollback. Enter sends; Alt+Enter (or Shift+Enter, where the terminal reports it) starts
+a new line, and pasted text keeps its line breaks. Esc or Ctrl-C stops the current turn,
+including a running command; Ctrl-C when idle clears the input, then quits. Before every write, edit and bash call it asks
 `Allow this?`: press `y` to allow, `n` or Esc to deny. Read runs without asking.
 
 Optional settings:

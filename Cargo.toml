@@ -13,12 +13,14 @@ repository = "https://github.com/LukeTheProgrammer/girdle"
 async-trait = "0.1"
 crossterm = "0.29"
 insta = "1"
+nix = { version = "0.32", features = ["signal"] }
 ratatui = { version = "0.30", features = ["crossterm_0_29", "unstable-rendered-line-info"] }
 reqwest = { version = "0.13", features = ["json"] }
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
+unicode-width = "0.2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "io-std", "io-util", "time", "process", "fs", "net"] }
 
 girdle-core = { path = "core" }

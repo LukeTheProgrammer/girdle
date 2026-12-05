@@ -43,6 +43,10 @@ pub enum AgentEvent {
     /// The agent finished its turn and is waiting for the next user message.
     TurnFinished,
 
+    /// The user cancelled the turn. Any partial reply was dropped and any running tool was
+    /// stopped.
+    TurnCancelled,
+
     /// Something went wrong that ended the turn early, such as a failed API request.
     Error(String),
 }
@@ -56,6 +60,8 @@ pub enum UserCommand {
     Approve(ToolCallId),
     /// The user refused the tool call with this id.
     Deny(ToolCallId),
+    /// Stop the current turn: drop the reply being streamed, or stop the running tool.
+    Cancel,
     /// Stop the agent task.
     Shutdown,
 }

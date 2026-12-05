@@ -17,15 +17,26 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Padding, Paragraph, Wrap};
 
 use crate::app::{App, ToolState};
+use crate::input::InputLayout;
+use crate::text::sanitize;
 
 /// Width of the tool sidebar, border included.
 const SIDEBAR_WIDTH: u16 = 34;
-/// Height of the input box, borders included.
-const INPUT_HEIGHT: u16 = 3;
+/// The most rows of typed text the input box shows; longer input scrolls.
+const MAX_INPUT_ROWS: usize = 5;
+/// Columns the input box uses besides the text: borders, padding and the `› ` prompt.
+const INPUT_CHROME: u16 = 2 + 2 + 2;
 
 pub fn draw(frame: &mut Frame, app: &App) {
-    let [main, input] = Layout::vertical([Constraint::Min(1), Constraint::Length(INPUT_HEIGHT)])
-        .areas(frame.area());
+    let area = frame.area();
+    let layout = app
+        .input
+        .layout(area.width.saturating_sub(INPUT_CHROME) as usize);
+    let input_rows = layout.rows.len().clamp(1, MAX_INPUT_ROWS);
+    let input_height = input_rows as u16 + 2;
+
+    let [main, input] =
+        Layout::vertical([Constraint::Min(1), Constraint::Length(input_height)]).areas(area);
     let [live, sidebar] =
         Layout::horizontal([Constraint::Min(20), Constraint::Length(SIDEBAR_WIDTH)])
             .spacing(1)
@@ -37,13 +48,13 @@ pub fn draw(frame: &mut Frame, app: &App) {
         draw_live(frame, app, live);
     }
     draw_sidebar(frame, app, sidebar);
-    draw_input(frame, app, input);
+    draw_input(frame, app, &layout, input);
 }
 
 /// The reply as it streams, scrolled so the newest text is visible.
 fn draw_live(frame: &mut Frame, app: &App, area: Rect) {
     let paragraph = if !app.live.is_empty() {
-        Paragraph::new(app.live.as_str())
+        Paragraph::new(sanitize(&app.live))
     } else if app.busy {
         Paragraph::new("Working…".dim().italic())
     } else {
@@ -110,20 +121,20 @@ fn draw_sidebar(frame: &mut Frame, app: &App, area: Rect) {
                 " ".into(),
                 icon,
                 " ".into(),
-                Span::from(tool.summary.as_str()),
+                Span::from(sanitize(&tool.summary)),
             ])
         })
         .collect();
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
-fn draw_input(frame: &mut Frame, app: &App, area: Rect) {
+fn draw_input(frame: &mut Frame, app: &App, layout: &InputLayout, area: Rect) {
     let status = if app.approval.is_some() {
-        " waiting for approval ".yellow()
+        " y allow · n deny · Ctrl-C cancel ".yellow()
     } else if app.busy {
-        " working ".cyan()
+        " working · Esc cancels ".cyan()
     } else {
-        " ready ".dim()
+        " Enter sends · Alt+Enter new line ".dim()
     };
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
@@ -136,18 +147,33 @@ fn draw_input(frame: &mut Frame, app: &App, area: Rect) {
         .title_bottom(Line::from(status).right_aligned());
     let inner = block.inner(area);
 
-    let prompt = Span::from("› ").cyan().bold();
-    let prompt_width = prompt.width() as u16;
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![prompt, app.input.text().into()])).block(block),
-        area,
-    );
+    // Scroll so the cursor's row is visible.
+    let visible = inner.height as usize;
+    let (cursor_row, cursor_col) = layout.cursor;
+    let first = (cursor_row + 1).saturating_sub(visible);
+
+    let lines: Vec<Line> = layout
+        .rows
+        .iter()
+        .enumerate()
+        .skip(first)
+        .take(visible)
+        .map(|(row, text)| {
+            let lead = if row == 0 {
+                Span::from("› ").cyan().bold()
+            } else {
+                Span::from("  ")
+            };
+            Line::from(vec![lead, Span::from(text.as_str())])
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(lines).block(block), area);
 
     // Show the terminal cursor in the input box unless a question is open.
     if app.approval.is_none() {
-        let before = Span::from(app.input.before_cursor()).width() as u16;
-        let x = (inner.x + prompt_width + before).min(inner.right().saturating_sub(1));
-        frame.set_cursor_position(Position::new(x, inner.y));
+        let x = inner.x + 2 + cursor_col as u16;
+        let y = inner.y + (cursor_row - first) as u16;
+        frame.set_cursor_position(Position::new(x.min(inner.right().saturating_sub(1)), y));
     }
 }
 
@@ -201,6 +227,18 @@ mod tests {
             id: "1".into(),
             summary: "$ cargo test".into(),
         });
+        insta::assert_snapshot!(render(&app));
+    }
+
+    #[test]
+    fn multi_line_input_grows_and_scrolls() {
+        let mut app = App::new("claude-opus-5-5");
+        app.on_paste(
+            &(1..=8)
+                .map(|n| format!("line {n}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
         insta::assert_snapshot!(render(&app));
     }
 

@@ -105,6 +105,8 @@ enum TurnError {
     Shutdown,
     /// The front end dropped its end of a channel, so nobody is listening.
     Disconnected,
+    /// The user cancelled the turn.
+    Cancelled,
     /// Something went wrong that the user should hear about.
     Failed(String),
 }
@@ -134,6 +136,7 @@ impl Agent {
                     self.history.push(Message::user_text(text));
                     let end = match self.run_turn().await {
                         Ok(()) => AgentEvent::TurnFinished,
+                        Err(TurnError::Cancelled) => AgentEvent::TurnCancelled,
                         Err(TurnError::Failed(message)) => AgentEvent::Error(message),
                         Err(TurnError::Shutdown | TurnError::Disconnected) => return,
                     };
@@ -141,8 +144,8 @@ impl Agent {
                         return;
                     }
                 }
-                // Nothing is waiting for approval between turns.
-                UserCommand::Approve(_) | UserCommand::Deny(_) => {}
+                // Nothing is running or waiting for approval between turns.
+                UserCommand::Approve(_) | UserCommand::Deny(_) | UserCommand::Cancel => {}
                 UserCommand::Shutdown => return,
             }
         }
@@ -151,7 +154,10 @@ impl Agent {
     /// Calls the model and runs its tools until it ends its turn.
     async fn run_turn(&mut self) -> Result<(), TurnError> {
         loop {
-            let message = self.stream_reply().await?;
+            // A cancelled reply is dropped: the partial message never enters the history.
+            let request = self.request();
+            let reply = stream_reply(&self.client, &self.events, &request);
+            let message = until_cancelled(&mut self.commands, reply).await??;
             self.history.push(Message {
                 role: Role::Assistant,
                 content: message.content.clone(),
@@ -193,26 +199,6 @@ impl Agent {
         }
     }
 
-    /// Sends the conversation to the model and streams the reply, forwarding text as it comes.
-    async fn stream_reply(&mut self) -> Result<AssembledMessage, TurnError> {
-        let request = self.request();
-        let mut stream = self.client.stream(&request).await?;
-        let mut builder = MessageBuilder::new();
-
-        while let Some(event) = stream.next().await {
-            let event = event?;
-            if let StreamEvent::ContentBlockDelta {
-                delta: Delta::TextDelta { text },
-                ..
-            } = &event
-            {
-                self.emit(AgentEvent::TextDelta(text.clone())).await?;
-            }
-            builder.apply(&event);
-        }
-        Ok(builder.finish())
-    }
-
     fn request(&self) -> MessagesRequest {
         MessagesRequest {
             model: self.config.model.clone(),
@@ -239,11 +225,23 @@ impl Agent {
         message: &AssembledMessage,
     ) -> Result<Vec<ContentBlock>, TurnError> {
         let mut results = Vec::new();
+        let mut cancelled = false;
         for block in &message.content {
             let ContentBlock::ToolUse { id, name, input } = block else {
                 continue;
             };
-            let (output, is_error) = self.run_tool(message, id, name, input).await?;
+            let (output, is_error) = if cancelled {
+                ("Not run: the user cancelled the turn.".to_owned(), true)
+            } else {
+                match self.run_tool(message, id, name, input).await {
+                    Ok(result) => result,
+                    Err(TurnError::Cancelled) => {
+                        cancelled = true;
+                        ("Cancelled by the user.".to_owned(), true)
+                    }
+                    Err(err) => return Err(err),
+                }
+            };
             self.emit(AgentEvent::ToolEnd {
                 id: id.clone(),
                 output: output.clone(),
@@ -255,6 +253,14 @@ impl Agent {
                 content: output,
                 is_error,
             });
+        }
+        if cancelled {
+            // Answer every call so the history stays valid, then end the turn.
+            self.history.push(Message {
+                role: Role::User,
+                content: results,
+            });
+            return Err(TurnError::Cancelled);
         }
         Ok(results)
     }
@@ -303,7 +309,9 @@ impl Agent {
             }
         }
 
-        Ok(match self.tools[index].run(input.clone()).await {
+        // Dropping the tool's future on cancel stops it (bash kills its processes).
+        let run = self.tools[index].run(input.clone());
+        Ok(match until_cancelled(&mut self.commands, run).await? {
             Ok(output) => (output, false),
             Err(err) => (err.to_string(), true),
         })
@@ -315,6 +323,7 @@ impl Agent {
             match self.commands.recv().await {
                 Some(UserCommand::Approve(answered)) if &answered == id => return Ok(true),
                 Some(UserCommand::Deny(answered)) if &answered == id => return Ok(false),
+                Some(UserCommand::Cancel) => return Err(TurnError::Cancelled),
                 Some(UserCommand::Shutdown) => return Err(TurnError::Shutdown),
                 None => return Err(TurnError::Disconnected),
                 // An answer for another call, or a message sent mid-turn: ignore it.
@@ -347,10 +356,62 @@ impl Agent {
     }
 
     async fn emit(&self, event: AgentEvent) -> Result<(), TurnError> {
-        self.events
-            .send(event)
-            .await
-            .map_err(|_| TurnError::Disconnected)
+        emit(&self.events, event).await
+    }
+}
+
+async fn emit(events: &mpsc::Sender<AgentEvent>, event: AgentEvent) -> Result<(), TurnError> {
+    events
+        .send(event)
+        .await
+        .map_err(|_| TurnError::Disconnected)
+}
+
+/// Sends the conversation to the model and streams the reply, forwarding text as it comes.
+///
+/// This is a free function, not a method, so it borrows only the client and the event
+/// sender. That leaves the command receiver free for [`until_cancelled`] to watch.
+async fn stream_reply(
+    client: &Client,
+    events: &mpsc::Sender<AgentEvent>,
+    request: &MessagesRequest,
+) -> Result<AssembledMessage, TurnError> {
+    let mut stream = client.stream(request).await?;
+    let mut builder = MessageBuilder::new();
+
+    while let Some(event) = stream.next().await {
+        let event = event?;
+        if let StreamEvent::ContentBlockDelta {
+            delta: Delta::TextDelta { text },
+            ..
+        } = &event
+        {
+            emit(events, AgentEvent::TextDelta(text.clone())).await?;
+        }
+        builder.apply(&event);
+    }
+    Ok(builder.finish())
+}
+
+/// Runs `work` until it finishes, or until the user cancels the turn or shuts down.
+///
+/// When the user cancels, `work` is dropped, which stops it at its next `.await`.
+async fn until_cancelled<T>(
+    commands: &mut mpsc::Receiver<UserCommand>,
+    work: impl Future<Output = T>,
+) -> Result<T, TurnError> {
+    tokio::pin!(work);
+    loop {
+        tokio::select! {
+            output = &mut work => return Ok(output),
+            command = commands.recv() => match command {
+                Some(UserCommand::Cancel) => return Err(TurnError::Cancelled),
+                Some(UserCommand::Shutdown) => return Err(TurnError::Shutdown),
+                None => return Err(TurnError::Disconnected),
+                // Approvals for other calls or messages sent mid-turn: ignore them.
+                Some(_) => {}
+            },
+        }
     }
 }
 
@@ -405,6 +466,26 @@ mod tests {
         async fn run(&self, input: Value) -> Result<ToolOutput, ToolError> {
             let input: ShoutInput = serde_json::from_value(input)?;
             Ok(input.text.to_uppercase())
+        }
+    }
+
+    /// A tool that takes a long time and needs no approval.
+    struct Nap;
+
+    #[async_trait]
+    impl Tool for Nap {
+        fn name(&self) -> &str {
+            "nap"
+        }
+        fn description(&self) -> &str {
+            "Sleeps for a minute."
+        }
+        fn input_schema(&self) -> Schema {
+            schema_for::<serde_json::Map<String, Value>>()
+        }
+        async fn run(&self, _input: Value) -> Result<ToolOutput, ToolError> {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            Ok("rested".into())
         }
     }
 
@@ -506,7 +587,11 @@ mod tests {
             system_prompt: "test".into(),
             ..AgentConfig::default()
         };
-        spawn_agent(Client::new("test-key", url), config, vec![Box::new(Shout)])
+        spawn_agent(
+            Client::new("test-key", url),
+            config,
+            vec![Box::new(Shout), Box::new(Nap)],
+        )
     }
 
     /// Collects events until the turn ends, answering approvals with `approve`.
@@ -521,7 +606,10 @@ mod tests {
                 };
                 agent.commands.send(answer).await.unwrap();
             }
-            let finished = matches!(event, AgentEvent::TurnFinished | AgentEvent::Error(_));
+            let finished = matches!(
+                event,
+                AgentEvent::TurnFinished | AgentEvent::TurnCancelled | AgentEvent::Error(_)
+            );
             turn.push(event);
             if finished {
                 break;
@@ -659,5 +747,101 @@ mod tests {
         let agent = start(url);
         agent.commands.send(UserCommand::Shutdown).await.unwrap();
         agent.task.await.unwrap();
+    }
+
+    /// A reply that calls `name` with empty input, once per id in `ids`.
+    fn tool_calls(name: &str, ids: &[&str]) -> Reply {
+        let mut events = vec![json!({"type": "message_start", "message": {"usage": {}}})];
+        for (index, id) in ids.iter().enumerate() {
+            events.push(json!({"type": "content_block_start", "index": index, "content_block": {"type": "tool_use", "id": id, "name": name, "input": {}}}));
+            events.push(json!({"type": "content_block_stop", "index": index}));
+        }
+        events.push(json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}}));
+        events.push(json!({"type": "message_stop"}));
+        sse(&events)
+    }
+
+    /// Waits for the first event matching `wanted`, returning everything seen so far.
+    async fn wait_for(
+        agent: &mut AgentHandle,
+        wanted: impl Fn(&AgentEvent) -> bool,
+    ) -> Vec<AgentEvent> {
+        let mut seen = Vec::new();
+        while let Some(event) = agent.events.recv().await {
+            let done = wanted(&event);
+            seen.push(event);
+            if done {
+                return seen;
+            }
+        }
+        panic!("agent stopped before the expected event; saw {seen:?}");
+    }
+
+    #[tokio::test]
+    async fn cancel_stops_a_running_tool_and_answers_every_call() {
+        let (url, server) = fake_api(vec![
+            tool_calls("nap", &["toolu_a", "toolu_b"]),
+            text_reply("Hi"),
+        ])
+        .await;
+        let mut agent = start(url);
+        agent
+            .commands
+            .send(UserCommand::Submit("go".into()))
+            .await
+            .unwrap();
+        wait_for(&mut agent, |e| matches!(e, AgentEvent::ToolStart { .. })).await;
+
+        agent.commands.send(UserCommand::Cancel).await.unwrap();
+        let rest = collect_turn(&mut agent, true).await;
+        assert_eq!(
+            rest,
+            vec![
+                AgentEvent::ToolEnd {
+                    id: "toolu_a".into(),
+                    output: "Cancelled by the user.".into(),
+                    is_error: true,
+                },
+                AgentEvent::ToolEnd {
+                    id: "toolu_b".into(),
+                    output: "Not run: the user cancelled the turn.".into(),
+                    is_error: true,
+                },
+                AgentEvent::TurnCancelled,
+            ]
+        );
+
+        // The next turn sends a valid history: both calls have results.
+        agent
+            .commands
+            .send(UserCommand::Submit("again".into()))
+            .await
+            .unwrap();
+        collect_turn(&mut agent, true).await;
+        let bodies = server.await.unwrap();
+        let messages = bodies[1]["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 4);
+        assert_eq!(messages[2]["content"][0]["tool_use_id"], "toolu_a");
+        assert_eq!(messages[2]["content"][1]["tool_use_id"], "toolu_b");
+        assert_eq!(messages[3]["content"][0]["text"], "again");
+    }
+
+    #[tokio::test]
+    async fn cancel_while_waiting_for_approval() {
+        let (url, _server) = fake_api(vec![shout_call("hey")]).await;
+        let mut agent = start(url);
+        agent
+            .commands
+            .send(UserCommand::Submit("go".into()))
+            .await
+            .unwrap();
+        wait_for(&mut agent, |e| {
+            matches!(e, AgentEvent::ApprovalNeeded { .. })
+        })
+        .await;
+
+        agent.commands.send(UserCommand::Cancel).await.unwrap();
+        let rest = collect_turn(&mut agent, true).await;
+        assert_eq!(rest.last(), Some(&AgentEvent::TurnCancelled));
     }
 }
