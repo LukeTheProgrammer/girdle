@@ -18,10 +18,11 @@ use std::time::Duration;
 
 use crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste, Event};
 use crossterm::execute;
-use girdle_core::anthropic::Client;
 use girdle_core::session::{Session, SessionStore};
 use girdle_core::transcript::transcript;
-use girdle_core::{AgentConfig, AgentHandle, Conversation, UserCommand, spawn_agent, tools};
+use girdle_core::{
+    AgentConfig, AgentHandle, Conversation, Provider, UserCommand, spawn_agent, tools,
+};
 use ratatui::widgets::{Paragraph, Widget, Wrap};
 use ratatui::{DefaultTerminal, TerminalOptions, Viewport};
 use tokio::sync::mpsc;
@@ -61,8 +62,9 @@ async fn main() -> ExitCode {
 /// Sets everything up, runs the TUI, and says how to resume afterwards.
 async fn run_app(resume: Resume, save: bool) -> Result<(), String> {
     // Check the setup before taking over the terminal, so errors print normally.
-    let client = Client::from_env().map_err(|err| err.to_string())?;
-    let config = AgentConfig::from_env();
+    load_dotenv()?;
+    let provider = Provider::from_env().map_err(|err| err.to_string())?;
+    let config = AgentConfig::from_env(&provider)?;
     let (conversation, resumed) = open_conversation(&resume, save, &config.model)?;
     let session_path = conversation.session.as_ref().map(|s| s.path().to_owned());
 
@@ -72,7 +74,7 @@ async fn run_app(resume: Resume, save: bool) -> Result<(), String> {
         app.show_transcript(transcript(&conversation.history, &tools));
         app.notice(format!("Resumed session {id}."));
     }
-    let agent = spawn_agent(client, config, tools, conversation);
+    let agent = spawn_agent(provider, config, tools, conversation);
 
     let (guard, mut terminal) =
         TerminalGuard::new().map_err(|err| format!("cannot set up the terminal: {err}"))?;
@@ -86,6 +88,16 @@ async fn run_app(resume: Resume, save: bool) -> Result<(), String> {
         println!("Session saved. Continue it with: girdle --resume {id}");
     }
     result.map_err(|err| err.to_string())
+}
+
+/// Loads settings from a `.env` file in the current directory or a parent, if there is one.
+/// Variables already set in the environment win over the file.
+fn load_dotenv() -> Result<(), String> {
+    match dotenvy::dotenv() {
+        Ok(_) => Ok(()),
+        Err(err) if err.not_found() => Ok(()),
+        Err(err) => Err(format!("cannot read .env: {err}")),
+    }
 }
 
 /// Finds the conversation to start with. Returns it, and the id of the session it

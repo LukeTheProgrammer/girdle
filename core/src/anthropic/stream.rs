@@ -141,6 +141,13 @@ impl MessageBuilder {
                 }
                 if let Some(usage) = usage {
                     self.usage.output_tokens = usage.output_tokens;
+                    // Anthropic reports input tokens at the start; other providers only at the end.
+                    if usage.input_tokens > 0 {
+                        self.usage.input_tokens = usage.input_tokens;
+                    }
+                    if usage.cache_read_input_tokens.is_some() {
+                        self.usage.cache_read_input_tokens = usage.cache_read_input_tokens;
+                    }
                 }
             }
             StreamEvent::ContentBlockStop { .. }

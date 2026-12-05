@@ -1,4 +1,5 @@
-//! The engine behind Girdle: the Messages API client, the agent loop, the tool interface and
+//! The engine behind Girdle: the model clients (Anthropic Messages and OpenAI-compatible chat
+//! completions), the agent loop, the tool interface and
 //! the built-in tools.
 //!
 //! The agent runs on its own tokio task and talks to a front end only through two channels:
@@ -9,11 +10,15 @@
 pub mod agent;
 pub mod anthropic;
 pub mod event;
+pub mod openai;
+pub mod provider;
 pub mod session;
+mod sse;
 pub mod tool;
 pub mod tools;
 pub mod transcript;
 
 pub use agent::{AgentConfig, AgentHandle, Conversation, spawn_agent};
 pub use event::{AgentEvent, ToolCallId, UserCommand};
+pub use provider::{Provider, ProviderError};
 pub use tool::{Tool, ToolError, ToolOutput, schema_for};

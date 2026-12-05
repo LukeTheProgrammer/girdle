@@ -10,9 +10,14 @@ Options:
       --no-save         Do not save this session
   -h, --help            Show this help
 
-Environment:
-  ANTHROPIC_API_KEY     API key (required)
-  GIRDLE_MODEL          Model id (default claude-opus-5-5)
+Environment (also read from a .env file in this directory or a parent):
+  OPENROUTER_API_KEY    Use OpenRouter (the default when set)
+  ANTHROPIC_API_KEY     Use the Anthropic API (when no OpenRouter key is set)
+  GIRDLE_PROVIDER       openrouter, anthropic, openai or openai-compatible
+  GIRDLE_BASE_URL       API base URL, e.g. http://localhost:11434/v1 for Ollama
+  GIRDLE_API_KEY        API key, overriding the provider's own variable
+  GIRDLE_MODEL          Model id (default: the provider's default)
+  GIRDLE_MAX_TOKENS     Longest reply, in tokens
   GIRDLE_EFFORT         low, medium, high, xhigh or max (default high)
   GIRDLE_COMPACT_AT     Input tokens at which older context is summarized (default 150000)
   GIRDLE_HOME           Where sessions are saved (default ~/.local/share/girdle)";

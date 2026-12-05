@@ -1,6 +1,6 @@
 //! A small Server-Sent Events decoder.
 //!
-//! The Messages API streams its reply as SSE: blocks of `field: value` lines separated by a
+//! Both the Messages API and OpenAI-compatible chat APIs stream their replies as SSE: blocks of `field: value` lines separated by a
 //! blank line. Bytes arrive in arbitrary chunks, so the decoder buffers until it has a whole
 //! event. See <https://html.spec.whatwg.org/multipage/server-sent-events.html>.
 

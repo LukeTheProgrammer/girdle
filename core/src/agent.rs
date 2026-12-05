@@ -9,11 +9,11 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::anthropic::{
-    AssembledMessage, CacheControl, Client, ClientError, ContentBlock, ContextManagement, Delta,
-    Message, MessageBuilder, MessagesRequest, OutputConfig, Role, StopReason, StreamEvent,
-    ToolDefinition,
+    AssembledMessage, CacheControl, ClientError, ContentBlock, ContextManagement, Delta, Message,
+    MessageBuilder, MessagesRequest, OutputConfig, Role, StopReason, StreamEvent, ToolDefinition,
 };
 use crate::event::{AgentEvent, ToolCallId, UserCommand};
+use crate::provider::Provider;
 use crate::session::Session;
 use crate::tool::Tool;
 
@@ -33,30 +33,45 @@ pub struct AgentConfig {
 }
 
 impl AgentConfig {
-    /// The defaults, overridden by `GIRDLE_MODEL`, `GIRDLE_EFFORT` and `GIRDLE_COMPACT_AT`
-    /// when set.
-    pub fn from_env() -> Self {
-        let mut config = AgentConfig::default();
-        if let Ok(model) = std::env::var("GIRDLE_MODEL") {
-            config.model = model;
-        }
-        if let Ok(effort) = std::env::var("GIRDLE_EFFORT") {
+    /// The defaults for `provider`, overridden by `GIRDLE_MODEL`, `GIRDLE_EFFORT`,
+    /// `GIRDLE_MAX_TOKENS` and `GIRDLE_COMPACT_AT` when set.
+    ///
+    /// Fails when `GIRDLE_MODEL` is not set and the provider has no default model.
+    pub fn from_env(provider: &Provider) -> Result<Self, String> {
+        let var = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
+        let mut config = AgentConfig {
+            max_tokens: provider.default_max_tokens(),
+            ..AgentConfig::default()
+        };
+        config.model = match var("GIRDLE_MODEL") {
+            Some(model) => model,
+            None => provider
+                .default_model()
+                .ok_or_else(|| {
+                    format!(
+                        "set GIRDLE_MODEL to choose a model for the {} provider",
+                        provider.label()
+                    )
+                })?
+                .to_owned(),
+        };
+        if let Some(effort) = var("GIRDLE_EFFORT") {
             config.effort = effort;
         }
-        if let Some(tokens) = std::env::var("GIRDLE_COMPACT_AT")
-            .ok()
-            .and_then(|value| value.parse().ok())
-        {
+        if let Some(tokens) = var("GIRDLE_MAX_TOKENS").and_then(|value| value.parse().ok()) {
+            config.max_tokens = tokens;
+        }
+        if let Some(tokens) = var("GIRDLE_COMPACT_AT").and_then(|value| value.parse().ok()) {
             config.compact_at = tokens;
         }
-        config
+        Ok(config)
     }
 }
 
 impl Default for AgentConfig {
     fn default() -> Self {
         AgentConfig {
-            model: "claude-opus-5-5".to_owned(),
+            model: crate::provider::ANTHROPIC_DEFAULT_MODEL.to_owned(),
             effort: "high".to_owned(),
             max_tokens: 64_000,
             system_prompt: default_system_prompt(),
@@ -101,7 +116,7 @@ pub struct Conversation {
 ///
 /// Must be called from inside a tokio runtime.
 pub fn spawn_agent(
-    client: Client,
+    client: impl Into<Provider>,
     config: AgentConfig,
     tools: Vec<Box<dyn Tool>>,
     conversation: Conversation,
@@ -109,7 +124,7 @@ pub fn spawn_agent(
     let (command_tx, command_rx) = mpsc::channel(CHANNEL_CAPACITY);
     let (event_tx, event_rx) = mpsc::channel(CHANNEL_CAPACITY);
     let agent = Agent {
-        client,
+        client: client.into(),
         config,
         tool_definitions: tools
             .iter()
@@ -149,7 +164,7 @@ impl From<ClientError> for TurnError {
 }
 
 struct Agent {
-    client: Client,
+    client: Provider,
     config: AgentConfig,
     tools: Vec<Box<dyn Tool>>,
     /// The tools as sent to the model, built once.
@@ -423,7 +438,7 @@ async fn emit(events: &mpsc::Sender<AgentEvent>, event: AgentEvent) -> Result<()
 /// This is a free function, not a method, so it borrows only the client and the event
 /// sender. That leaves the command receiver free for [`until_cancelled`] to watch.
 async fn stream_reply(
-    client: &Client,
+    client: &Provider,
     events: &mpsc::Sender<AgentEvent>,
     request: &MessagesRequest<'_>,
 ) -> Result<AssembledMessage, TurnError> {
@@ -513,6 +528,7 @@ fn tool_definition(tool: &dyn Tool) -> ToolDefinition {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::anthropic::Client;
     use crate::tool::{ToolError, ToolOutput, schema_for};
     use async_trait::async_trait;
     use schemars::{JsonSchema, Schema};
@@ -987,6 +1003,81 @@ mod tests {
         assert_eq!(
             bodies[1]["messages"][1]["content"][0],
             json!({ "type": "compaction", "content": "Summary." })
+        );
+    }
+
+    /// A chat-completions stream made of these chunks, ending with `[DONE]`.
+    fn chat_sse(chunks: &[Value]) -> Reply {
+        let mut body: String = chunks
+            .iter()
+            .map(|chunk| format!("data: {chunk}\n\n"))
+            .collect();
+        body.push_str("data: [DONE]\n\n");
+        Reply { status: 200, body }
+    }
+
+    #[tokio::test]
+    async fn openai_compatible_provider_runs_tools_and_sends_results_back() {
+        let call = chat_sse(&[
+            json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "call_1", "type": "function", "function": {"name": "shout", "arguments": ""}}]}}]}),
+            json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"arguments": "{\"text\":"}}]}}]}),
+            json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"arguments": "\"hey\"}"}}]}, "finish_reason": "tool_calls"}]}),
+        ]);
+        let answer = chat_sse(&[
+            json!({"choices": [{"delta": {"content": "Done"}, "finish_reason": "stop"}]}),
+            json!({"choices": [], "usage": {"prompt_tokens": 9, "completion_tokens": 1}}),
+        ]);
+        let (url, server) = fake_api(vec![call, answer]).await;
+        let config = AgentConfig {
+            model: "some/model:free".into(),
+            system_prompt: "test".into(),
+            ..AgentConfig::default()
+        };
+        let mut agent = spawn_agent(
+            crate::openai::Client::new(url, Some("test-key".into())),
+            config,
+            vec![Box::new(Shout)],
+            Conversation::default(),
+        );
+        agent
+            .commands
+            .send(UserCommand::Submit("go".into()))
+            .await
+            .unwrap();
+
+        let turn = collect_turn(&mut agent, true).await;
+        assert!(turn.contains(&AgentEvent::ToolEnd {
+            id: "call_1".into(),
+            output: "HEY".into(),
+            is_error: false,
+        }));
+        assert_eq!(
+            &turn[turn.len() - 2..],
+            &[
+                AgentEvent::TextDelta("Done".into()),
+                AgentEvent::TurnFinished
+            ]
+        );
+
+        let bodies = server.await.unwrap();
+        assert_eq!(bodies[0]["model"], "some/model:free");
+        assert_eq!(bodies[0]["tools"][0]["function"]["name"], "shout");
+        assert_eq!(
+            bodies[1]["messages"],
+            json!([
+                { "role": "system", "content": "test" },
+                { "role": "user", "content": "go" },
+                {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": { "name": "shout", "arguments": "{\"text\":\"hey\"}" },
+                    }],
+                },
+                { "role": "tool", "tool_call_id": "call_1", "content": "HEY" },
+            ])
         );
     }
 

@@ -4,17 +4,16 @@
 //! [`StreamEvent`]s as they arrive. Feed them to a [`MessageBuilder`] to get the finished
 //! message.
 
-mod sse;
 mod stream;
 mod types;
 
-pub use stream::{AssembledMessage, Delta, MessageBuilder, StreamEvent};
+pub use stream::{AssembledMessage, Delta, MessageBuilder, MessageDeltaBody, StreamEvent};
 pub use types::{
     CacheControl, ContentBlock, ContextManagement, MIN_COMPACTION_TRIGGER, Message,
     MessagesRequest, OutputConfig, Role, StopReason, ToolDefinition, Usage,
 };
 
-use sse::SseDecoder;
+use crate::sse::SseDecoder;
 use std::collections::VecDeque;
 use stream::ApiErrorBody;
 

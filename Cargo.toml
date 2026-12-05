@@ -12,6 +12,7 @@ repository = "https://github.com/LukeTheProgrammer/girdle"
 [workspace.dependencies]
 async-trait = "0.1"
 crossterm = "0.29"
+dotenvy = "0.15"
 insta = "1"
 nix = { version = "0.32", features = ["signal"] }
 ratatui = { version = "0.30", features = ["crossterm_0_29", "unstable-rendered-line-info"] }

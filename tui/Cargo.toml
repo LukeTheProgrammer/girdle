@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 crossterm.workspace = true
+dotenvy.workspace = true
 girdle-core.workspace = true
 ratatui.workspace = true
 tokio.workspace = true
