@@ -10,6 +10,7 @@ use girdle_core::session::SessionStore;
 use girdle_core::settings::{
     DEFAULT_ENVIRONMENT, EnvironmentConfig, is_environment_name, shorten_home,
 };
+use girdle_core::tools::FolderAccess;
 use girdle_core::usage::UsageStore;
 use girdle_core::{CredentialStore, SavedTo, Settings};
 
@@ -260,6 +261,39 @@ pub fn run_command(command: EnvCommand, mut settings: Settings) -> Result<(), St
             Ok(())
         }
     }
+}
+
+/// Checks the environment in use may work in the current folder, offering to allow it,
+/// and returns the folders its file tools may use.
+pub fn check_folder(settings: &mut Settings) -> Result<FolderAccess, String> {
+    let name = settings.environment_name().to_owned();
+    let cwd = std::env::current_dir()
+        .and_then(std::fs::canonicalize)
+        .map_err(|err| format!("cannot read the current directory: {err}"))?;
+    let access = |settings: &Settings| {
+        let folders = settings
+            .environment()
+            .map(EnvironmentConfig::folder_paths)
+            .unwrap_or_default();
+        FolderAccess::only(&name, folders)
+    };
+    let current = access(settings);
+    if current.allows(&cwd) {
+        return Ok(current);
+    }
+
+    let place = shorten_home(&cwd);
+    let question =
+        format!("The {name} environment may not use {place} yet. Allow it (and its subfolders)?");
+    if std::io::stdin().is_terminal() && std::io::stderr().is_terminal() && confirm(&question)? {
+        allow_folder(settings, ".")?;
+        eprintln!("girdle: {name} may now use {place}.");
+        return Ok(access(settings));
+    }
+    Err(format!(
+        "the {name} environment may not use {place}. Allow it with `girdle env allow --env \
+         {name}`, or choose another environment with --env."
+    ))
 }
 
 /// Prints the environment in use.

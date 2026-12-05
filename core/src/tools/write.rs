@@ -5,11 +5,21 @@ use schemars::{JsonSchema, Schema};
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::{check_sensitive_path, str_field};
+use super::{FolderAccess, check_sensitive_path, str_field};
 use crate::tool::{Tool, ToolError, ToolOutput, schema_for};
 
 /// Creates or overwrites a file.
-pub struct Write;
+#[derive(Debug, Clone, Default)]
+pub struct Write {
+    access: FolderAccess,
+}
+
+impl Write {
+    /// Writes only within `access`.
+    pub fn new(access: FolderAccess) -> Self {
+        Write { access }
+    }
+}
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -50,6 +60,7 @@ impl Tool for Write {
     async fn run(&self, input: Value) -> Result<ToolOutput, ToolError> {
         let input: WriteInput = serde_json::from_value(input)?;
         check_sensitive_path(&input.path, None)?;
+        self.access.check(&input.path)?;
         let path = Path::new(&input.path);
         let fail =
             |err: std::io::Error| ToolError::Failed(format!("cannot write {}: {err}", input.path));
@@ -75,7 +86,7 @@ mod tests {
     async fn writes_and_creates_parent_dirs() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a/b/c.txt");
-        let output = Write
+        let output = Write::default()
             .run(json!({ "path": path, "content": "hello" }))
             .await
             .unwrap();
@@ -85,6 +96,6 @@ mod tests {
 
     #[test]
     fn needs_approval() {
-        assert!(Write.needs_approval());
+        assert!(Write::default().needs_approval());
     }
 }

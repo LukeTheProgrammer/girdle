@@ -128,7 +128,8 @@ async fn run_app(options: RunOptions, mut settings: Settings) -> Result<(), Stri
     let (conversation, resumed) = open_conversation(&sessions, &resume, save, &config.model)?;
     let session_path = conversation.session.as_ref().map(|s| s.path().to_owned());
 
-    let tools = tools::default_tools();
+    let access = envs::check_folder(&mut settings)?;
+    let tools = tools::tools_for(access, tools::Bash);
     let mut app = App::new(config.model.clone());
     app.environment = Some(settings.environment_name().to_owned());
     if let Some(id) = &resumed {

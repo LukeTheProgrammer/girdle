@@ -3,11 +3,21 @@ use schemars::{JsonSchema, Schema};
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::{check_sensitive_path, str_field};
+use super::{FolderAccess, check_sensitive_path, str_field};
 use crate::tool::{Tool, ToolError, ToolOutput, schema_for};
 
 /// Replaces one exact piece of text in a file.
-pub struct Edit;
+#[derive(Debug, Clone, Default)]
+pub struct Edit {
+    access: FolderAccess,
+}
+
+impl Edit {
+    /// Edits only within `access`.
+    pub fn new(access: FolderAccess) -> Self {
+        Edit { access }
+    }
+}
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -50,6 +60,7 @@ impl Tool for Edit {
             return Err(ToolError::InvalidInput("old_text must not be empty".into()));
         }
         check_sensitive_path(&input.path, None)?;
+        self.access.check(&input.path)?;
 
         let text = tokio::fs::read_to_string(&input.path)
             .await
@@ -91,7 +102,8 @@ mod tests {
     #[tokio::test]
     async fn replaces_a_unique_match() {
         let file = file_with("fn main() {\n    old();\n}\n");
-        Edit.run(json!({ "path": file.path(), "old_text": "old()", "new_text": "new()" }))
+        Edit::default()
+            .run(json!({ "path": file.path(), "old_text": "old()", "new_text": "new()" }))
             .await
             .unwrap();
         assert_eq!(
@@ -104,7 +116,7 @@ mod tests {
     async fn refuses_a_missing_or_repeated_match() {
         let file = file_with("a a");
         for old_text in ["a", "b"] {
-            let err = Edit
+            let err = Edit::default()
                 .run(json!({ "path": file.path(), "old_text": old_text, "new_text": "c" }))
                 .await
                 .unwrap_err();

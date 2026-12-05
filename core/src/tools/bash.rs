@@ -29,6 +29,7 @@ pub const SCRUBBED_ENV_VARS: &[&str] = &[
 ];
 
 /// Runs a shell command with `bash -c`.
+#[derive(Debug, Clone, Default)]
 pub struct Bash;
 
 #[derive(Deserialize, JsonSchema)]

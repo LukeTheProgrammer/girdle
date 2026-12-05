@@ -5,7 +5,7 @@ use schemars::{JsonSchema, Schema};
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::{check_sensitive_path, is_outside_workspace, str_field, truncate};
+use super::{FolderAccess, check_sensitive_path, is_outside_workspace, str_field, truncate};
 use crate::tool::{Tool, ToolError, ToolOutput, schema_for};
 
 /// The most lines returned when no `limit` is given.
@@ -17,20 +17,29 @@ const MAX_BYTES: usize = 50_000;
 #[derive(Debug, Clone)]
 pub struct Read {
     workspace_root: Option<PathBuf>,
+    access: FolderAccess,
 }
 
 impl Read {
-    /// Uses the current working directory as the workspace boundary for approval checks.
-    pub fn from_cwd() -> Self {
+    /// Reads within `access`. Without restrictions, reading outside the working directory
+    /// asks for approval; with them, reading outside the allowed folders is refused.
+    pub fn new(access: FolderAccess) -> Self {
         Read {
             workspace_root: std::env::current_dir().ok(),
+            access,
         }
+    }
+
+    /// Uses the current working directory as the workspace boundary for approval checks.
+    pub fn from_cwd() -> Self {
+        Read::new(FolderAccess::unrestricted())
     }
 
     /// Uses an explicit directory as the workspace boundary.
     pub fn with_root(workspace_root: impl Into<PathBuf>) -> Self {
         Read {
             workspace_root: Some(workspace_root.into()),
+            access: FolderAccess::unrestricted(),
         }
     }
 }
@@ -65,6 +74,10 @@ impl Tool for Read {
         let Some(path) = input.get("path").and_then(|v| v.as_str()) else {
             return false;
         };
+        // Within an environment the allowed folders decide, and anything else is refused.
+        if self.access.is_restricted() {
+            return false;
+        }
         match &self.workspace_root {
             Some(root) => is_outside_workspace(path, root),
             None => true,
@@ -78,6 +91,7 @@ impl Tool for Read {
     async fn run(&self, input: Value) -> Result<ToolOutput, ToolError> {
         let input: ReadInput = serde_json::from_value(input)?;
         check_sensitive_path(&input.path, self.workspace_root.as_deref())?;
+        self.access.check(&input.path)?;
         let text = tokio::fs::read_to_string(&input.path)
             .await
             .map_err(|err| ToolError::Failed(format!("cannot read {}: {err}", input.path)))?;

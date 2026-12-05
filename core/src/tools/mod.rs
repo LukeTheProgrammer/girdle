@@ -16,14 +16,83 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::tool::{Tool, ToolError};
 
-/// The default tool set.
+/// The default tool set, with no folder restrictions.
 pub fn default_tools() -> Vec<Box<dyn Tool>> {
+    tools_for(FolderAccess::unrestricted(), Bash)
+}
+
+/// The tool set for an environment: file tools limited to `access`, and `bash`.
+pub fn tools_for(access: FolderAccess, bash: Bash) -> Vec<Box<dyn Tool>> {
     vec![
-        Box::new(Read::from_cwd()),
-        Box::new(Write),
-        Box::new(Edit),
-        Box::new(Bash),
+        Box::new(Read::new(access.clone())),
+        Box::new(Write::new(access.clone())),
+        Box::new(Edit::new(access)),
+        Box::new(bash),
     ]
+}
+
+/// The folders the file tools may use: every folder of the environment, subfolders
+/// included. Unrestricted when Girdle runs without environments (tests, embedding).
+#[derive(Debug, Clone, Default)]
+pub struct FolderAccess {
+    environment: String,
+    /// `None` means anywhere.
+    folders: Option<Vec<PathBuf>>,
+}
+
+impl FolderAccess {
+    pub fn unrestricted() -> Self {
+        FolderAccess::default()
+    }
+
+    /// Only `folders` (and what is inside them), for the environment `environment`.
+    pub fn only(environment: impl Into<String>, folders: Vec<PathBuf>) -> Self {
+        let folders = folders
+            .into_iter()
+            .map(|folder| canonicalize_best_effort(&folder).unwrap_or(folder))
+            .collect();
+        FolderAccess {
+            environment: environment.into(),
+            folders: Some(folders),
+        }
+    }
+
+    pub fn is_restricted(&self) -> bool {
+        self.folders.is_some()
+    }
+
+    /// The allowed folders, resolved. Empty when unrestricted.
+    pub fn folders(&self) -> &[PathBuf] {
+        self.folders.as_deref().unwrap_or(&[])
+    }
+
+    /// Whether `path` (absolute, resolved) is inside an allowed folder.
+    pub fn allows(&self, path: &Path) -> bool {
+        match &self.folders {
+            None => true,
+            Some(folders) => folders.iter().any(|folder| path.starts_with(folder)),
+        }
+    }
+
+    /// Refuses `raw_path` (relative to the working directory) when it resolves outside the
+    /// allowed folders, symlinks included.
+    pub(crate) fn check(&self, raw_path: &str) -> Result<(), ToolError> {
+        if self.folders.is_none() {
+            return Ok(());
+        }
+        let cwd = std::env::current_dir().ok();
+        let candidate = resolve_candidate(raw_path, cwd.as_deref());
+        let resolved = canonicalize_best_effort(&candidate).unwrap_or(candidate);
+        if self.allows(&resolved) {
+            Ok(())
+        } else {
+            Err(ToolError::Failed(format!(
+                "refusing {raw_path}: it is outside the folders the {} environment may use. \
+                 The user can allow a folder with `girdle env allow --env {} <dir>`.",
+                self.environment, self.environment
+            )))
+        }
+    }
 }
 
 /// Checks whether `raw_path` resolves outside `workspace_root`.
@@ -237,6 +306,40 @@ mod tests {
     fn truncate_respects_char_boundaries() {
         let out = truncate("héllo", 2); // 'é' spans bytes 1..3
         assert!(out.starts_with("h\n[output truncated: 1 of 6 bytes"));
+    }
+
+    #[test]
+    fn folder_access_allows_only_its_folders_and_follows_symlinks() {
+        let allowed = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        std::fs::write(other.path().join("secret.txt"), "x").unwrap();
+        let access = FolderAccess::only("work", vec![allowed.path().to_owned()]);
+
+        let inside = allowed.path().join("src/new.rs");
+        assert!(access.check(inside.to_str().unwrap()).is_ok());
+        let outside = other.path().join("secret.txt");
+        let err = access
+            .check(outside.to_str().unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("work environment"), "{err}");
+        assert!(
+            access
+                .check(&format!("{}/../x", allowed.path().display()))
+                .is_err()
+        );
+
+        #[cfg(unix)]
+        {
+            let link = allowed.path().join("escape");
+            std::os::unix::fs::symlink(other.path(), &link).unwrap();
+            assert!(
+                access
+                    .check(link.join("secret.txt").to_str().unwrap())
+                    .is_err()
+            );
+        }
+        assert!(FolderAccess::unrestricted().check("/etc/hostname").is_ok());
     }
 
     #[test]
