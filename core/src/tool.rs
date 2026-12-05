@@ -50,6 +50,12 @@ pub trait Tool: Send + Sync {
         false
     }
 
+    /// A one-line description of what a call with this input will do, shown when asking the
+    /// user for approval and in the activity log.
+    fn summarize(&self, input: &Value) -> String {
+        format!("{} {input}", self.name())
+    }
+
     /// Runs the tool with the input the model gave.
     async fn run(&self, input: Value) -> Result<ToolOutput, ToolError>;
 }

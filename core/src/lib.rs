@@ -1,4 +1,5 @@
-//! The engine behind Girdle: event types, the tool interface and the agent task.
+//! The engine behind Girdle: the Messages API client, the agent loop, the tool interface and
+//! the built-in tools.
 //!
 //! The agent runs on its own tokio task and talks to a front end only through two channels:
 //! the front end sends [`UserCommand`]s in, and the agent sends [`AgentEvent`]s out. Nothing is
@@ -6,9 +7,11 @@
 //! conversation.
 
 pub mod agent;
+pub mod anthropic;
 pub mod event;
 pub mod tool;
+pub mod tools;
 
-pub use agent::{AgentHandle, spawn_agent};
+pub use agent::{AgentConfig, AgentHandle, spawn_agent};
 pub use event::{AgentEvent, ToolCallId, UserCommand};
 pub use tool::{Tool, ToolError, ToolOutput, schema_for};

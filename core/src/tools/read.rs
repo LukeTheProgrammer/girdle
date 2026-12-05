@@ -1,0 +1,110 @@
+use async_trait::async_trait;
+use schemars::{JsonSchema, Schema};
+use serde::Deserialize;
+use serde_json::Value;
+
+use super::{str_field, truncate};
+use crate::tool::{Tool, ToolError, ToolOutput, schema_for};
+
+/// The most lines returned when no `limit` is given.
+const DEFAULT_LIMIT: usize = 2000;
+/// The most bytes returned in one call.
+const MAX_BYTES: usize = 50_000;
+
+/// Reads a text file.
+pub struct Read;
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ReadInput {
+    /// Path of the file to read.
+    path: String,
+    /// Line to start at, counting from 1. Defaults to 1.
+    offset: Option<usize>,
+    /// Maximum number of lines to return. Defaults to 2000.
+    limit: Option<usize>,
+}
+
+#[async_trait]
+impl Tool for Read {
+    fn name(&self) -> &str {
+        "read"
+    }
+
+    fn description(&self) -> &str {
+        "Read a text file. Returns up to 2000 lines by default; use offset and limit to read \
+         other parts of long files."
+    }
+
+    fn input_schema(&self) -> Schema {
+        schema_for::<ReadInput>()
+    }
+
+    fn summarize(&self, input: &Value) -> String {
+        format!("read {}", str_field(input, "path"))
+    }
+
+    async fn run(&self, input: Value) -> Result<ToolOutput, ToolError> {
+        let input: ReadInput = serde_json::from_value(input)?;
+        let text = tokio::fs::read_to_string(&input.path)
+            .await
+            .map_err(|err| ToolError::Failed(format!("cannot read {}: {err}", input.path)))?;
+
+        let offset = input.offset.unwrap_or(1).max(1);
+        let limit = input.limit.unwrap_or(DEFAULT_LIMIT);
+        let total = text.lines().count();
+        let selected: Vec<&str> = text.lines().skip(offset - 1).take(limit).collect();
+
+        let mut output = selected.join("\n");
+        let last = offset - 1 + selected.len();
+        if last < total {
+            output.push_str(&format!(
+                "\n[lines {offset}-{last} of {total}; use offset={} to read more]",
+                last + 1
+            ));
+        }
+        Ok(truncate(&output, MAX_BYTES))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn file_with(lines: usize) -> tempfile::NamedTempFile {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let text: Vec<String> = (1..=lines).map(|n| format!("line {n}")).collect();
+        std::fs::write(file.path(), text.join("\n")).unwrap();
+        file
+    }
+
+    #[tokio::test]
+    async fn reads_a_whole_file() {
+        let file = file_with(3);
+        let output = Read.run(json!({ "path": file.path() })).await.unwrap();
+        assert_eq!(output, "line 1\nline 2\nline 3");
+    }
+
+    #[tokio::test]
+    async fn reads_a_range_and_says_there_is_more() {
+        let file = file_with(10);
+        let output = Read
+            .run(json!({ "path": file.path(), "offset": 3, "limit": 2 }))
+            .await
+            .unwrap();
+        assert_eq!(
+            output,
+            "line 3\nline 4\n[lines 3-4 of 10; use offset=5 to read more]"
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_file_is_an_error() {
+        let err = Read
+            .run(json!({ "path": "/definitely/not/here" }))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ToolError::Failed(_)));
+    }
+}

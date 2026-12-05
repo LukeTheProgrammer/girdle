@@ -1,15 +1,70 @@
-//! The agent task and the handle a front end uses to talk to it.
+//! The agent loop and the handle a front end uses to talk to it.
 //!
-//! This is a stub: it echoes each message back as a stream of text deltas so the channel
-//! wiring can be exercised before the Messages client and tools exist.
+//! One user message starts a turn. In a turn the agent streams a reply from the model, runs
+//! the tools it asked for (after the user approves the ones that need it), sends the results
+//! back, and repeats until the model ends its turn.
 
+use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use crate::event::{AgentEvent, UserCommand};
+use crate::anthropic::{
+    AssembledMessage, CacheControl, Client, ClientError, ContentBlock, Delta, Message,
+    MessageBuilder, MessagesRequest, OutputConfig, Role, StopReason, StreamEvent, ToolDefinition,
+};
+use crate::event::{AgentEvent, ToolCallId, UserCommand};
+use crate::tool::Tool;
 
 /// How many messages each channel buffers before the sender waits.
 const CHANNEL_CAPACITY: usize = 64;
+
+/// Settings for the model requests.
+#[derive(Debug, Clone)]
+pub struct AgentConfig {
+    pub model: String,
+    /// `low`, `medium`, `high`, `xhigh` or `max`.
+    pub effort: String,
+    pub max_tokens: u32,
+    pub system_prompt: String,
+}
+
+impl AgentConfig {
+    /// The defaults, overridden by `GIRDLE_MODEL` and `GIRDLE_EFFORT` when set.
+    pub fn from_env() -> Self {
+        let mut config = AgentConfig::default();
+        if let Ok(model) = std::env::var("GIRDLE_MODEL") {
+            config.model = model;
+        }
+        if let Ok(effort) = std::env::var("GIRDLE_EFFORT") {
+            config.effort = effort;
+        }
+        config
+    }
+}
+
+impl Default for AgentConfig {
+    fn default() -> Self {
+        AgentConfig {
+            model: "claude-opus-5-5".to_owned(),
+            effort: "high".to_owned(),
+            max_tokens: 64_000,
+            system_prompt: default_system_prompt(),
+        }
+    }
+}
+
+fn default_system_prompt() -> String {
+    let cwd = std::env::current_dir()
+        .map(|dir| dir.display().to_string())
+        .unwrap_or_else(|_| "unknown".to_owned());
+    format!(
+        "You are Girdle, a coding agent running in a terminal. You help the user with software \
+         tasks in the working directory {cwd}.\n\
+         Use the tools to read files, change them and run commands. Read a file before you \
+         edit it, and prefer edit to write for changing part of a file. Keep replies short: \
+         the user reads them in a terminal."
+    )
+}
 
 /// The front end's side of a running agent.
 pub struct AgentHandle {
@@ -24,10 +79,18 @@ pub struct AgentHandle {
 /// Starts the agent on its own tokio task and returns the channels to talk to it.
 ///
 /// Must be called from inside a tokio runtime.
-pub fn spawn_agent() -> AgentHandle {
+pub fn spawn_agent(client: Client, config: AgentConfig, tools: Vec<Box<dyn Tool>>) -> AgentHandle {
     let (command_tx, command_rx) = mpsc::channel(CHANNEL_CAPACITY);
     let (event_tx, event_rx) = mpsc::channel(CHANNEL_CAPACITY);
-    let task = tokio::spawn(run(command_rx, event_tx));
+    let agent = Agent {
+        client,
+        config,
+        tools,
+        history: Vec::new(),
+        commands: command_rx,
+        events: event_tx,
+    };
+    let task = tokio::spawn(agent.run());
 
     AgentHandle {
         commands: command_tx,
@@ -36,48 +99,424 @@ pub fn spawn_agent() -> AgentHandle {
     }
 }
 
-/// The agent's main loop: wait for a command, act on it, report events.
-async fn run(mut commands: mpsc::Receiver<UserCommand>, events: mpsc::Sender<AgentEvent>) {
-    while let Some(command) = commands.recv().await {
-        match command {
-            UserCommand::Submit(text) => {
-                if reply(&text, &events).await.is_err() {
-                    // The front end dropped its receiver, so nobody is listening.
-                    break;
-                }
-            }
-            // No tool ever asks for approval yet, so there is nothing to approve or deny.
-            UserCommand::Approve(_) | UserCommand::Deny(_) => {}
-            UserCommand::Shutdown => break,
-        }
+/// Why a turn stopped early.
+enum TurnError {
+    /// The front end asked the agent to stop.
+    Shutdown,
+    /// The front end dropped its end of a channel, so nobody is listening.
+    Disconnected,
+    /// Something went wrong that the user should hear about.
+    Failed(String),
+}
+
+impl From<ClientError> for TurnError {
+    fn from(err: ClientError) -> Self {
+        TurnError::Failed(err.to_string())
     }
 }
 
-/// Stub reply: echoes the user's text back one word at a time.
-async fn reply(
-    text: &str,
-    events: &mpsc::Sender<AgentEvent>,
-) -> Result<(), mpsc::error::SendError<AgentEvent>> {
-    events
-        .send(AgentEvent::TextDelta("You said:".to_owned()))
-        .await?;
-    for word in text.split_whitespace() {
-        events
-            .send(AgentEvent::TextDelta(format!(" {word}")))
-            .await?;
+struct Agent {
+    client: Client,
+    config: AgentConfig,
+    tools: Vec<Box<dyn Tool>>,
+    /// The whole conversation, sent with every request.
+    history: Vec<Message>,
+    commands: mpsc::Receiver<UserCommand>,
+    events: mpsc::Sender<AgentEvent>,
+}
+
+impl Agent {
+    /// The main loop: wait for a user message, run a turn, report how it ended.
+    async fn run(mut self) {
+        while let Some(command) = self.commands.recv().await {
+            match command {
+                UserCommand::Submit(text) => {
+                    self.history.push(Message::user_text(text));
+                    let end = match self.run_turn().await {
+                        Ok(()) => AgentEvent::TurnFinished,
+                        Err(TurnError::Failed(message)) => AgentEvent::Error(message),
+                        Err(TurnError::Shutdown | TurnError::Disconnected) => return,
+                    };
+                    if self.events.send(end).await.is_err() {
+                        return;
+                    }
+                }
+                // Nothing is waiting for approval between turns.
+                UserCommand::Approve(_) | UserCommand::Deny(_) => {}
+                UserCommand::Shutdown => return,
+            }
+        }
     }
-    events.send(AgentEvent::TurnFinished).await
+
+    /// Calls the model and runs its tools until it ends its turn.
+    async fn run_turn(&mut self) -> Result<(), TurnError> {
+        loop {
+            let message = self.stream_reply().await?;
+            self.history.push(Message {
+                role: Role::Assistant,
+                content: message.content.clone(),
+            });
+
+            match message.stop_reason {
+                Some(StopReason::ToolUse) => {
+                    let results = self.run_tools(&message).await?;
+                    self.history.push(Message {
+                        role: Role::User,
+                        content: results,
+                    });
+                }
+                // The API paused a long turn; sending the conversation back resumes it.
+                Some(StopReason::PauseTurn) => {}
+                Some(StopReason::EndTurn | StopReason::StopSequence) => return Ok(()),
+                Some(StopReason::MaxTokens) => {
+                    self.skip_tools(
+                        &message,
+                        "the reply hit max_tokens before this call finished",
+                    );
+                    return Err(TurnError::Failed(
+                        "The reply was cut off at the max_tokens limit.".to_owned(),
+                    ));
+                }
+                Some(StopReason::Refusal) => {
+                    self.skip_tools(&message, "the model declined to continue");
+                    return Err(TurnError::Failed(
+                        "The model declined to continue.".to_owned(),
+                    ));
+                }
+                other => {
+                    self.skip_tools(&message, "the reply ended unexpectedly");
+                    return Err(TurnError::Failed(format!(
+                        "The reply ended unexpectedly (stop reason {other:?})."
+                    )));
+                }
+            }
+        }
+    }
+
+    /// Sends the conversation to the model and streams the reply, forwarding text as it comes.
+    async fn stream_reply(&mut self) -> Result<AssembledMessage, TurnError> {
+        let request = self.request();
+        let mut stream = self.client.stream(&request).await?;
+        let mut builder = MessageBuilder::new();
+
+        while let Some(event) = stream.next().await {
+            let event = event?;
+            if let StreamEvent::ContentBlockDelta {
+                delta: Delta::TextDelta { text },
+                ..
+            } = &event
+            {
+                self.emit(AgentEvent::TextDelta(text.clone())).await?;
+            }
+            builder.apply(&event);
+        }
+        Ok(builder.finish())
+    }
+
+    fn request(&self) -> MessagesRequest {
+        MessagesRequest {
+            model: self.config.model.clone(),
+            max_tokens: self.config.max_tokens,
+            system: self.config.system_prompt.clone(),
+            messages: self.history.clone(),
+            tools: self
+                .tools
+                .iter()
+                .map(|tool| tool_definition(tool.as_ref()))
+                .collect(),
+            output_config: OutputConfig {
+                effort: self.config.effort.clone(),
+            },
+            cache_control: CacheControl::EPHEMERAL,
+            fallbacks: "default",
+            stream: true,
+        }
+    }
+
+    /// Runs every tool call in the message, in order, and returns their results.
+    async fn run_tools(
+        &mut self,
+        message: &AssembledMessage,
+    ) -> Result<Vec<ContentBlock>, TurnError> {
+        let mut results = Vec::new();
+        for block in &message.content {
+            let ContentBlock::ToolUse { id, name, input } = block else {
+                continue;
+            };
+            let (output, is_error) = self.run_tool(message, id, name, input).await?;
+            self.emit(AgentEvent::ToolEnd {
+                id: id.clone(),
+                output: output.clone(),
+                is_error,
+            })
+            .await?;
+            results.push(ContentBlock::ToolResult {
+                tool_use_id: id.clone(),
+                content: output,
+                is_error,
+            });
+        }
+        Ok(results)
+    }
+
+    /// Runs one tool call. Returns the text for the model and whether it is an error.
+    async fn run_tool(
+        &mut self,
+        message: &AssembledMessage,
+        id: &ToolCallId,
+        name: &str,
+        input: &Value,
+    ) -> Result<(String, bool), TurnError> {
+        self.emit(AgentEvent::ToolStart {
+            id: id.clone(),
+            name: name.to_owned(),
+            input: input.clone(),
+        })
+        .await?;
+
+        if let Some((_, raw)) = message
+            .invalid_tool_inputs
+            .iter()
+            .find(|(bad, _)| bad == id)
+        {
+            return Ok((json!({ "INVALID_JSON": raw }).to_string(), true));
+        }
+        let Some(index) = self.tools.iter().position(|tool| tool.name() == name) else {
+            return Ok((format!("There is no tool named {name}."), true));
+        };
+
+        if self.tools[index].needs_approval() {
+            let summary = self.tools[index].summarize(input);
+            self.emit(AgentEvent::ApprovalNeeded {
+                id: id.clone(),
+                name: name.to_owned(),
+                summary,
+            })
+            .await?;
+            if !self.wait_for_approval(id).await? {
+                return Ok(("The user denied this tool call.".to_owned(), true));
+            }
+        }
+
+        Ok(match self.tools[index].run(input.clone()).await {
+            Ok(output) => (output, false),
+            Err(err) => (err.to_string(), true),
+        })
+    }
+
+    /// Waits until the user approves or denies the call with this id.
+    async fn wait_for_approval(&mut self, id: &ToolCallId) -> Result<bool, TurnError> {
+        loop {
+            match self.commands.recv().await {
+                Some(UserCommand::Approve(answered)) if &answered == id => return Ok(true),
+                Some(UserCommand::Deny(answered)) if &answered == id => return Ok(false),
+                Some(UserCommand::Shutdown) => return Err(TurnError::Shutdown),
+                None => return Err(TurnError::Disconnected),
+                // An answer for another call, or a message sent mid-turn: ignore it.
+                Some(_) => {}
+            }
+        }
+    }
+
+    /// Answers each tool call in a message that will not run, so the history stays valid:
+    /// the API rejects a `tool_use` block that has no matching `tool_result`.
+    fn skip_tools(&mut self, message: &AssembledMessage, reason: &str) {
+        let results: Vec<ContentBlock> = message
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::ToolUse { id, .. } => Some(ContentBlock::ToolResult {
+                    tool_use_id: id.clone(),
+                    content: format!("Not run: {reason}."),
+                    is_error: true,
+                }),
+                _ => None,
+            })
+            .collect();
+        if !results.is_empty() {
+            self.history.push(Message {
+                role: Role::User,
+                content: results,
+            });
+        }
+    }
+
+    async fn emit(&self, event: AgentEvent) -> Result<(), TurnError> {
+        self.events
+            .send(event)
+            .await
+            .map_err(|_| TurnError::Disconnected)
+    }
+}
+
+/// Describes a tool to the model.
+fn tool_definition(tool: &dyn Tool) -> ToolDefinition {
+    let mut schema = tool.input_schema().to_value();
+    if let Some(object) = schema.as_object_mut() {
+        // schemars adds these; the API does not need them.
+        object.remove("$schema");
+        object.remove("title");
+    }
+    ToolDefinition {
+        name: tool.name().to_owned(),
+        description: tool.description().to_owned(),
+        input_schema: schema,
+        eager_input_streaming: true,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tool::{ToolError, ToolOutput, schema_for};
+    use async_trait::async_trait;
+    use schemars::{JsonSchema, Schema};
+    use serde::Deserialize;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
 
-    /// Collects events until the end of the turn.
-    async fn collect_turn(events: &mut mpsc::Receiver<AgentEvent>) -> Vec<AgentEvent> {
+    /// A tool that needs approval and returns its input text.
+    struct Shout;
+
+    #[derive(Deserialize, JsonSchema)]
+    struct ShoutInput {
+        text: String,
+    }
+
+    #[async_trait]
+    impl Tool for Shout {
+        fn name(&self) -> &str {
+            "shout"
+        }
+        fn description(&self) -> &str {
+            "Upper-cases text."
+        }
+        fn input_schema(&self) -> Schema {
+            schema_for::<ShoutInput>()
+        }
+        fn needs_approval(&self) -> bool {
+            true
+        }
+        async fn run(&self, input: Value) -> Result<ToolOutput, ToolError> {
+            let input: ShoutInput = serde_json::from_value(input)?;
+            Ok(input.text.to_uppercase())
+        }
+    }
+
+    /// An HTTP response the fake API sends.
+    struct Reply {
+        status: u16,
+        body: String,
+    }
+
+    /// A streamed reply made of these events.
+    fn sse(events: &[Value]) -> Reply {
+        let body = events
+            .iter()
+            .map(|event| {
+                format!(
+                    "event: {}\ndata: {event}\n\n",
+                    event["type"].as_str().unwrap()
+                )
+            })
+            .collect();
+        Reply { status: 200, body }
+    }
+
+    fn text_reply(text: &str) -> Reply {
+        sse(&[
+            json!({"type": "message_start", "message": {"usage": {"input_tokens": 5}}}),
+            json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+            json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}}),
+            json!({"type": "content_block_stop", "index": 0}),
+            json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 3}}),
+            json!({"type": "message_stop"}),
+        ])
+    }
+
+    fn shout_call(text: &str) -> Reply {
+        let input = json!({ "text": text }).to_string();
+        sse(&[
+            json!({"type": "message_start", "message": {"usage": {"input_tokens": 5}}}),
+            json!({"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "toolu_1", "name": "shout", "input": {}}}),
+            json!({"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": input}}),
+            json!({"type": "content_block_stop", "index": 0}),
+            json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}}),
+            json!({"type": "message_stop"}),
+        ])
+    }
+
+    /// Serves `replies` in order, one per connection, and returns the request bodies it got.
+    async fn fake_api(replies: Vec<Reply>) -> (String, JoinHandle<Vec<Value>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            let mut bodies = Vec::new();
+            for reply in replies {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                bodies.push(read_request_body(&mut socket).await);
+                let content_type = if reply.status == 200 {
+                    "text/event-stream"
+                } else {
+                    "application/json"
+                };
+                let response = format!(
+                    "HTTP/1.1 {} X\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    reply.status,
+                    reply.body.len(),
+                    reply.body
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+                socket.shutdown().await.unwrap();
+            }
+            bodies
+        });
+        (url, task)
+    }
+
+    /// Reads one HTTP request and returns its JSON body.
+    async fn read_request_body(socket: &mut tokio::net::TcpStream) -> Value {
+        let mut data = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = socket.read(&mut buf).await.unwrap();
+            data.extend_from_slice(&buf[..n]);
+            let Some(end) = data.windows(4).position(|w| w == b"\r\n\r\n") else {
+                continue;
+            };
+            let head = String::from_utf8_lossy(&data[..end]).to_lowercase();
+            let length: usize = head
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .map(|value| value.trim().parse().unwrap())
+                .unwrap_or(0);
+            if data.len() >= end + 4 + length {
+                return serde_json::from_slice(&data[end + 4..end + 4 + length]).unwrap();
+            }
+        }
+    }
+
+    fn start(url: String) -> AgentHandle {
+        let config = AgentConfig {
+            system_prompt: "test".into(),
+            ..AgentConfig::default()
+        };
+        spawn_agent(Client::new("test-key", url), config, vec![Box::new(Shout)])
+    }
+
+    /// Collects events until the turn ends, answering approvals with `approve`.
+    async fn collect_turn(agent: &mut AgentHandle, approve: bool) -> Vec<AgentEvent> {
         let mut turn = Vec::new();
-        while let Some(event) = events.recv().await {
-            let finished = event == AgentEvent::TurnFinished;
+        while let Some(event) = agent.events.recv().await {
+            if let AgentEvent::ApprovalNeeded { id, .. } = &event {
+                let answer = if approve {
+                    UserCommand::Approve(id.clone())
+                } else {
+                    UserCommand::Deny(id.clone())
+                };
+                agent.commands.send(answer).await.unwrap();
+            }
+            let finished = matches!(event, AgentEvent::TurnFinished | AgentEvent::Error(_));
             turn.push(event);
             if finished {
                 break;
@@ -87,38 +526,132 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn submit_streams_a_reply_then_finishes_the_turn() {
-        let mut agent = spawn_agent();
+    async fn streams_text_and_finishes() {
+        let (url, server) = fake_api(vec![text_reply("Hello")]).await;
+        let mut agent = start(url);
         agent
             .commands
-            .send(UserCommand::Submit("hello there".into()))
+            .send(UserCommand::Submit("hi".into()))
             .await
             .unwrap();
 
-        let turn = collect_turn(&mut agent.events).await;
-
+        let turn = collect_turn(&mut agent, true).await;
         assert_eq!(
             turn,
             vec![
-                AgentEvent::TextDelta("You said:".into()),
-                AgentEvent::TextDelta(" hello".into()),
-                AgentEvent::TextDelta(" there".into()),
+                AgentEvent::TextDelta("Hello".into()),
+                AgentEvent::TurnFinished
+            ]
+        );
+
+        let bodies = server.await.unwrap();
+        let request = &bodies[0];
+        assert_eq!(request["model"], "claude-opus-5-5");
+        assert_eq!(request["stream"], true);
+        assert_eq!(
+            request["messages"],
+            json!([{ "role": "user", "content": [{ "type": "text", "text": "hi" }] }])
+        );
+        assert_eq!(request["tools"][0]["name"], "shout");
+        assert_eq!(request["tools"][0]["eager_input_streaming"], true);
+        assert!(request["tools"][0]["input_schema"].get("$schema").is_none());
+    }
+
+    #[tokio::test]
+    async fn approved_tool_runs_and_result_is_sent_back() {
+        let (url, server) = fake_api(vec![shout_call("hey"), text_reply("Done")]).await;
+        let mut agent = start(url);
+        agent
+            .commands
+            .send(UserCommand::Submit("go".into()))
+            .await
+            .unwrap();
+
+        let turn = collect_turn(&mut agent, true).await;
+        assert_eq!(
+            turn,
+            vec![
+                AgentEvent::ToolStart {
+                    id: "toolu_1".into(),
+                    name: "shout".into(),
+                    input: json!({ "text": "hey" }),
+                },
+                AgentEvent::ApprovalNeeded {
+                    id: "toolu_1".into(),
+                    name: "shout".into(),
+                    summary: "shout {\"text\":\"hey\"}".into(),
+                },
+                AgentEvent::ToolEnd {
+                    id: "toolu_1".into(),
+                    output: "HEY".into(),
+                    is_error: false,
+                },
+                AgentEvent::TextDelta("Done".into()),
                 AgentEvent::TurnFinished,
             ]
+        );
+
+        let bodies = server.await.unwrap();
+        let messages = bodies[1]["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[1]["content"][0]["type"], "tool_use");
+        assert_eq!(
+            messages[2]["content"][0],
+            json!({ "type": "tool_result", "tool_use_id": "toolu_1", "content": "HEY" })
+        );
+    }
+
+    #[tokio::test]
+    async fn denied_tool_is_reported_as_an_error_result() {
+        let (url, server) = fake_api(vec![shout_call("hey"), text_reply("OK")]).await;
+        let mut agent = start(url);
+        agent
+            .commands
+            .send(UserCommand::Submit("go".into()))
+            .await
+            .unwrap();
+
+        let turn = collect_turn(&mut agent, false).await;
+        assert!(turn.contains(&AgentEvent::ToolEnd {
+            id: "toolu_1".into(),
+            output: "The user denied this tool call.".into(),
+            is_error: true,
+        }));
+
+        let bodies = server.await.unwrap();
+        assert_eq!(bodies[1]["messages"][2]["content"][0]["is_error"], true);
+    }
+
+    #[tokio::test]
+    async fn api_errors_end_the_turn_with_an_error_event() {
+        let error =
+            json!({"type": "error", "error": {"type": "invalid_request_error", "message": "bad"}});
+        let (url, _server) = fake_api(vec![Reply {
+            status: 400,
+            body: error.to_string(),
+        }])
+        .await;
+        let mut agent = start(url);
+        agent
+            .commands
+            .send(UserCommand::Submit("hi".into()))
+            .await
+            .unwrap();
+
+        let turn = collect_turn(&mut agent, true).await;
+        assert_eq!(
+            turn,
+            vec![AgentEvent::Error(
+                "API error (invalid_request_error): bad".into()
+            )]
         );
     }
 
     #[tokio::test]
     async fn shutdown_ends_the_task() {
-        let agent = spawn_agent();
+        let (url, _server) = fake_api(vec![]).await;
+        let agent = start(url);
         agent.commands.send(UserCommand::Shutdown).await.unwrap();
         agent.task.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn dropping_the_command_sender_ends_the_task() {
-        let AgentHandle { commands, task, .. } = spawn_agent();
-        drop(commands);
-        task.await.unwrap();
     }
 }
