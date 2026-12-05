@@ -16,11 +16,13 @@ The agent runs on its own tokio task. The front end sends `UserCommand`s to it a
 ## Install
 
 ```sh
-cargo install --path tui --root ~/.local
+./install.sh
 ```
 
-This builds a release binary at `~/.local/bin/girdle`; make sure `~/.local/bin` is on your
-`PATH`. Run the same command again to update after pulling changes. To run from the source
+This runs `cargo install --locked --path tui --root ~/.local`, which builds a release binary
+at `~/.local/bin/girdle` (cargo warns if `~/.local/bin` is not on your `PATH`). Set `PREFIX` to
+install elsewhere (the binary goes to `$PREFIX/bin`); extra arguments are passed to
+`cargo install`. Run it again to update after pulling changes. To run from the source
 tree without installing, use `cargo run -p girdle-tui`.
 
 Girdle needs an API key for a model provider; see [API keys](#api-keys) and
