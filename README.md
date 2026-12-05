@@ -48,7 +48,7 @@ Type `/model` to see the current model, `/model <model>` to switch models for th
 session (for example `/model baidu/ernie-5.5-flash-preview:free`), or `/model <model>
 <provider>` to switch provider too (for example `/model claude-opus-5-5 anthropic`); the
 provider's key must be stored (see [API keys](#api-keys)) or set in the environment. To
-change the default for new sessions, set `GIRDLE_MODEL`.
+change the model for new sessions, see [Choosing a model](#choosing-a-model).
 
 `girdle --inline` uses only the bottom 12 rows of the terminal instead: they show the
 streaming reply, the tool sidebar and the input box, and finished messages are printed above
@@ -153,22 +153,15 @@ Requests go to `https://openrouter.ai/api/v1` with the header `X-Title: Girdle`.
 
 The default model is `nvidia/nemotron-3-ultra-550b-a55b:free`: a free model with reliable
 tool calling (550B-parameter MoE, 1M-token context). Free models are rate-limited and come
-and go. To pick another, list the free models that support tools:
-
-```sh
-curl -s https://openrouter.ai/api/v1/models | jq -r '.data[]
-  | select((.id | endswith(":free")) and (.supported_parameters | index("tools")))
-  | .id'
-```
-
-and set `GIRDLE_MODEL` to one of them. `baidu/ernie-5.5-flash-preview:free` also passed the
-live tool-call test below. Paid models work the same way, without the `:free` suffix.
+and go; `girdle model list` shows the current ones (see [Choosing a model](#choosing-a-model)).
+`baidu/ernie-5.5-flash-preview:free` also passed the live tool-call test below. Paid models
+work the same way, without the `:free` suffix.
 
 ### Anthropic
 
 Store the key with `/auth anthropic` (or `girdle auth set anthropic`). The default model is
 `claude-opus-5-5`. If you also have an OpenRouter key, set `GIRDLE_PROVIDER=anthropic` to
-use this one.
+use this one (or `girdle model set claude-opus-5-5 --provider anthropic`).
 
 ### Other OpenAI-compatible APIs
 
@@ -186,7 +179,43 @@ export GIRDLE_MODEL=qwen3:32b
 
 `GIRDLE_MODEL` is required for these, since there is no sensible default.
 
-### Settings
+## Choosing a model
+
+```sh
+girdle model                                   # the model and provider Girdle will use, and why
+girdle model list                              # free OpenRouter models with tool calling
+girdle model list --all                        # ...paid ones too
+girdle model set <model> [--provider <name>]   # save the default in ~/.girdle/settings.json
+girdle model unset                             # remove the saved default
+girdle --model <model> [--provider <name>]     # this run only
+```
+
+Inside Girdle, `/model` does the same for the current session.
+
+## Settings file
+
+`~/.girdle/settings.json` (or the file `GIRDLE_SETTINGS` names) holds your defaults. Every
+field is optional:
+
+```json
+{
+  "provider": "openrouter",
+  "model": "baidu/ernie-5.5-flash-preview:free",
+  "base_url": "https://openrouter.ai/api/v1",
+  "max_tokens": 32000,
+  "effort": "high",
+  "compact_at": 150000,
+  "app_url": "https://example.com/your-app"
+}
+```
+
+Each field matches the environment variable of the same name in [All settings](#all-settings) (`model` is
+`GIRDLE_MODEL`, and so on). Command-line options win over environment variables, which win
+over the file. Unknown fields are an error, so a typo does not go unnoticed. API keys never go
+in this file; use `girdle auth` or environment variables. The file tools refuse to read or
+change `~/.girdle`, since its settings decide where your key is sent.
+
+### All settings
 
 - `GIRDLE_PROVIDER`: `openrouter`, `anthropic`, `openai` or `openai-compatible`
 - `GIRDLE_BASE_URL`: API base URL, for any provider
@@ -197,6 +226,7 @@ export GIRDLE_MODEL=qwen3:32b
 - `GIRDLE_COMPACT_AT`: input tokens at which older context is summarized (default 150000,
   minimum 50000)
 - `GIRDLE_HOME`: where sessions are saved (default `~/.local/share/girdle`)
+- `GIRDLE_SETTINGS`: the settings file (default `~/.girdle/settings.json`)
 - `ANTHROPIC_BASE_URL`: API base URL (default `https://api.anthropic.com`)
 
 ## Check

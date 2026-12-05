@@ -13,7 +13,7 @@ use girdle_core::credentials::{infer_provider, normalize_provider};
 use girdle_core::oauth::{PendingOAuth, open_browser};
 use girdle_core::{
     AgentConfig, CredentialStore, Provider, ProviderError, ResolvedProvider, SavedTo, SecretSource,
-    SecretString, UserCommand,
+    SecretString, Settings, UserCommand,
 };
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -25,7 +25,7 @@ use crate::cli::AuthCommand;
 pub type LoginResult = Result<SecretString, String>;
 
 /// Runs a `girdle auth ...` subcommand outside the TUI.
-pub async fn run_command(command: AuthCommand) -> Result<(), String> {
+pub async fn run_command(command: AuthCommand, settings: &Settings) -> Result<(), String> {
     let store = CredentialStore::from_env();
     match command {
         AuthCommand::Login => {
@@ -67,7 +67,7 @@ pub async fn run_command(command: AuthCommand) -> Result<(), String> {
             Ok(())
         }
         AuthCommand::Status => {
-            for line in status_lines(&store, None)? {
+            for line in status_lines(&store, None, settings)? {
                 println!("{line}");
             }
             Ok(())
@@ -197,6 +197,7 @@ fn env_override_warning(provider: &str) -> Option<String> {
 fn status_lines(
     store: &CredentialStore,
     active: Option<(&str, &SecretSource)>,
+    settings: &Settings,
 ) -> Result<Vec<String>, String> {
     let mut lines = Vec::new();
     let entries = store.status().map_err(|err| err.to_string())?;
@@ -210,7 +211,7 @@ fn status_lines(
     }
     match active {
         Some((label, source)) => lines.push(format!("In use: {label}, key from {source}.")),
-        None => match Provider::from_store(store) {
+        None => match Provider::resolve_with(Some(store), |name| settings.var(name)) {
             Ok(resolved) => lines.push(format!(
                 "Girdle will use: {}, key from {}.",
                 resolved.provider.label(),
@@ -224,8 +225,8 @@ fn status_lines(
 }
 
 /// Builds the command that makes the agent use `provider`, and the model it will use.
-fn activation(provider: Provider) -> Result<(UserCommand, String), String> {
-    let config = AgentConfig::from_env(&provider)?;
+fn activation(provider: Provider, settings: &Settings) -> Result<(UserCommand, String), String> {
+    let config = AgentConfig::from_vars(Some(&provider), |name| settings.var(name))?;
     let model = config.model.clone();
     let command = UserCommand::SetProvider {
         provider: Box::new(provider),
@@ -238,6 +239,7 @@ fn activation(provider: Provider) -> Result<(UserCommand, String), String> {
 /// Handles the auth actions of the TUI.
 pub struct AuthController {
     store: CredentialStore,
+    settings: Settings,
     /// The provider in use and where its key came from, if any.
     active: Option<(String, SecretSource)>,
     /// A browser login waiting for its callback.
@@ -249,11 +251,13 @@ impl AuthController {
     /// Returns the controller and the channel that receives browser-login results.
     pub fn new(
         store: CredentialStore,
+        settings: Settings,
         active: Option<&ResolvedProvider>,
     ) -> (Self, mpsc::Receiver<LoginResult>) {
         let (tx, rx) = mpsc::channel(1);
         let controller = AuthController {
             store,
+            settings,
             active: active.map(|r| (r.provider.label().to_owned(), r.source.clone())),
             login: None,
             login_results: tx,
@@ -278,7 +282,7 @@ impl AuthController {
                 let kind = match provider.as_deref().map(normalize_provider).transpose() {
                     Ok(Some(kind)) => kind,
                     Ok(None) => {
-                        let configured = std::env::var("GIRDLE_PROVIDER").ok();
+                        let configured = self.settings.var("GIRDLE_PROVIDER");
                         infer_provider(key.expose(), configured.as_deref())
                     }
                     Err(err) => {
@@ -293,7 +297,7 @@ impl AuthController {
                     .active
                     .as_ref()
                     .map(|(label, source)| (label.as_str(), source));
-                match status_lines(&self.store, active) {
+                match status_lines(&self.store, active, &self.settings) {
                     Ok(lines) => app.notice(lines.join("\n")),
                     Err(err) => app.notice(err),
                 }
@@ -335,7 +339,7 @@ impl AuthController {
             if var == "GIRDLE_PROVIDER" {
                 Some(kind.clone())
             } else {
-                std::env::var(var).ok()
+                self.settings.var(var)
             }
         });
         let resolved = match resolved {
@@ -347,8 +351,9 @@ impl AuthController {
                 return Vec::new();
             }
         };
-        let max_tokens = std::env::var("GIRDLE_MAX_TOKENS")
-            .ok()
+        let max_tokens = self
+            .settings
+            .var("GIRDLE_MAX_TOKENS")
             .and_then(|value| value.parse().ok())
             .unwrap_or_else(|| resolved.provider.default_max_tokens());
         let label = resolved.provider.label().to_owned();
@@ -421,7 +426,8 @@ impl AuthController {
         if let Some(warning) = env_override_warning(kind) {
             app.notice(warning);
         }
-        let provider = match Provider::from_key(kind, key) {
+        let provider = match Provider::from_key_with_vars(kind, key, |name| self.settings.var(name))
+        {
             Ok(provider) => provider,
             Err(err) => {
                 app.notice(format!("The key is saved, but cannot be used yet: {err}"));
@@ -438,7 +444,7 @@ impl AuthController {
         app: &mut App,
     ) -> Vec<UserCommand> {
         let label = provider.label().to_owned();
-        match activation(provider) {
+        match activation(provider, &self.settings) {
             Ok((command, model)) => {
                 app.notice(format!("Now using {label} with model {model}."));
                 app.model = model;
@@ -485,7 +491,7 @@ impl AuthController {
 
         // Pick the provider again: a key from the environment, or another stored key, may
         // still be available.
-        match Provider::from_store(&self.store) {
+        match Provider::resolve_with(Some(&self.store), |name| self.settings.var(name)) {
             Ok(resolved) => {
                 let unchanged = self.active.as_ref().is_some_and(|(label, source)| {
                     label == resolved.provider.label() && *source == resolved.source

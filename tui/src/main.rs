@@ -13,6 +13,7 @@ mod auth;
 mod cli;
 mod history;
 mod input;
+mod model;
 mod text;
 mod ui;
 
@@ -23,11 +24,12 @@ use std::time::Duration;
 
 use crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste, Event};
 use crossterm::execute;
+use girdle_core::credentials::normalize_provider;
 use girdle_core::session::{Session, SessionStore};
 use girdle_core::transcript::transcript;
 use girdle_core::{
-    AgentConfig, AgentHandle, Conversation, CredentialStore, Provider, ProviderError, UserCommand,
-    spawn_agent, tools,
+    AgentConfig, AgentHandle, Conversation, CredentialStore, Provider, ProviderError, Settings,
+    UserCommand, spawn_agent, tools,
 };
 use ratatui::widgets::{Paragraph, Widget, Wrap};
 use ratatui::{DefaultTerminal, TerminalOptions, Viewport};
@@ -35,7 +37,7 @@ use tokio::sync::mpsc;
 
 use app::{Action, App};
 use auth::{AuthController, LoginResult};
-use cli::{Command, Resume};
+use cli::{Command, Resume, RunOptions};
 
 /// Rows the inline viewport takes at the bottom of the terminal.
 const VIEWPORT_HEIGHT: u16 = 12;
@@ -49,18 +51,22 @@ async fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    let settings = match Settings::load() {
+        Ok(settings) => settings,
+        Err(err) => {
+            eprintln!("girdle: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
     let result = match command {
         Command::Help => {
             println!("{}", cli::USAGE);
             Ok(())
         }
         Command::ListSessions => list_sessions(),
-        Command::Auth(command) => auth::run_command(command).await,
-        Command::Run {
-            resume,
-            save,
-            inline,
-        } => run_app(resume, save, inline).await,
+        Command::Auth(command) => auth::run_command(command, &settings).await,
+        Command::Model(command) => model::run_command(command, settings).await,
+        Command::Run(options) => run_app(options, settings).await,
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -72,16 +78,33 @@ async fn main() -> ExitCode {
 }
 
 /// Sets everything up, runs the TUI, and says how to resume afterwards.
-async fn run_app(resume: Resume, save: bool, inline: bool) -> Result<(), String> {
+async fn run_app(options: RunOptions, mut settings: Settings) -> Result<(), String> {
+    let RunOptions {
+        resume,
+        save,
+        inline,
+        model,
+        provider,
+    } = options;
+    if let Some(model) = model {
+        settings = settings.with_override("GIRDLE_MODEL", model);
+    }
+    if let Some(provider) = provider {
+        let provider = normalize_provider(&provider).map_err(|err| err.to_string())?;
+        settings = settings.with_override("GIRDLE_PROVIDER", provider);
+    }
+
     // Check the setup before taking over the terminal, so errors print normally. With no
     // key at all the TUI still starts, so the user can run /login or /auth.
     let store = CredentialStore::from_env();
-    let resolved = match Provider::from_store(&store) {
+    let resolved = match Provider::resolve_with(Some(&store), |name| settings.var(name)) {
         Ok(resolved) => Some(resolved),
         Err(ProviderError::NoKey) => None,
         Err(err) => return Err(err.to_string()),
     };
-    let config = AgentConfig::from_optional_provider(resolved.as_ref().map(|r| &r.provider))?;
+    let config = AgentConfig::from_vars(resolved.as_ref().map(|r| &r.provider), |name| {
+        settings.var(name)
+    })?;
     let (conversation, resumed) = open_conversation(&resume, save, &config.model)?;
     let session_path = conversation.session.as_ref().map(|s| s.path().to_owned());
 
@@ -98,7 +121,7 @@ async fn run_app(resume: Resume, save: bool, inline: bool) -> Result<(), String>
              to paste a key.",
         );
     }
-    let (auth, login_results) = AuthController::new(store, resolved.as_ref());
+    let (auth, login_results) = AuthController::new(store, settings, resolved.as_ref());
     let agent = spawn_agent(
         resolved.map(|resolved| resolved.provider),
         config,

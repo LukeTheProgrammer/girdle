@@ -46,7 +46,16 @@ impl AgentConfig {
     /// The defaults for an optional `provider`, overridden by `GIRDLE_MODEL`,
     /// `GIRDLE_EFFORT`, `GIRDLE_MAX_TOKENS` and `GIRDLE_COMPACT_AT` when set.
     pub fn from_optional_provider(provider: Option<&Provider>) -> Result<Self, String> {
-        let var = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
+        Self::from_vars(provider, |name| std::env::var(name).ok())
+    }
+
+    /// Like [`AgentConfig::from_optional_provider`], reading the settings through `var`
+    /// (for example [`Settings::var`](crate::settings::Settings::var)).
+    pub fn from_vars(
+        provider: Option<&Provider>,
+        var: impl Fn(&str) -> Option<String>,
+    ) -> Result<Self, String> {
+        let var = |name: &str| var(name).filter(|value| !value.is_empty());
         let mut config = AgentConfig {
             max_tokens: provider.map_or(32_000, Provider::default_max_tokens),
             ..AgentConfig::default()

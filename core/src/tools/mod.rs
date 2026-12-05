@@ -139,6 +139,8 @@ fn sensitive_paths(var: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Vec<Path
         ] {
             paths.push(home.join(rel));
         }
+        // Settings choose where requests (and so the API key) are sent.
+        paths.push(home.join(".girdle"));
         if env("XDG_CONFIG_HOME").is_none() {
             paths.push(home.join(".config/girdle"));
         }
@@ -151,6 +153,9 @@ fn sensitive_paths(var: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Vec<Path
     }
     if let Some(xdg_data) = env("XDG_DATA_HOME") {
         paths.push(xdg_data.join("girdle/credentials.json"));
+    }
+    if let Some(settings) = env("GIRDLE_SETTINGS") {
+        paths.push(settings);
     }
     if let Some(girdle_home) = env("GIRDLE_HOME") {
         paths.push(girdle_home.join("credentials.json"));
@@ -250,6 +255,10 @@ mod tests {
         let creds = home.path().join(".local/share/girdle/credentials.json");
         std::fs::create_dir_all(creds.parent().unwrap()).unwrap();
         std::fs::write(&creds, "{}").unwrap();
+
+        let settings = home.path().join(".girdle/settings.json");
+        std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        std::fs::write(&settings, "{}").unwrap();
 
         let normal = workspace.path().join("src/main.rs");
         std::fs::create_dir_all(normal.parent().unwrap()).unwrap();

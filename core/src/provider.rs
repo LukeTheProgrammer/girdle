@@ -309,6 +309,65 @@ fn build_provider(
     })
 }
 
+/// One model in OpenRouter's catalogue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelInfo {
+    pub id: String,
+    pub context_length: Option<u64>,
+    /// Whether the model accepts tool definitions. Girdle needs this.
+    pub tools: bool,
+    /// Whether the model is free to use (its id ends in `:free`).
+    pub free: bool,
+}
+
+/// Fetches OpenRouter's model list from `base_url` (such as [`OPENROUTER_BASE_URL`]). It
+/// needs no API key.
+pub async fn openrouter_models(base_url: &str) -> Result<Vec<ModelInfo>, ClientError> {
+    let url = format!("{}/models", base_url.trim_end_matches('/'));
+    let response = reqwest::Client::new()
+        .get(url)
+        .header("X-Title", APP_NAME)
+        .send()
+        .await?;
+    let status = response.status();
+    let body = response.text().await?;
+    if !status.is_success() {
+        return Err(ClientError::Api {
+            kind: format!("http_{}", status.as_u16()),
+            message: body,
+        });
+    }
+    parse_models(&body)
+}
+
+fn parse_models(body: &str) -> Result<Vec<ModelInfo>, ClientError> {
+    #[derive(serde::Deserialize)]
+    struct List {
+        data: Vec<Entry>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Entry {
+        id: String,
+        #[serde(default)]
+        context_length: Option<u64>,
+        #[serde(default)]
+        supported_parameters: Option<Vec<String>>,
+    }
+    let list: List = serde_json::from_str(body)?;
+    Ok(list
+        .data
+        .into_iter()
+        .map(|entry| ModelInfo {
+            free: entry.id.ends_with(":free"),
+            tools: entry
+                .supported_parameters
+                .is_some_and(|params| params.iter().any(|p| p == "tools")),
+            id: entry.id,
+            context_length: entry.context_length,
+        })
+        .collect())
+}
+
 /// The events of one streamed reply, from either API.
 pub enum ReplyStream {
     Anthropic(anthropic::MessageStream),
@@ -411,6 +470,38 @@ mod tests {
         assert_eq!(
             pick(&[("GIRDLE_PROVIDER", "nope")]).err(),
             Some(ProviderError::Unknown("nope".into()))
+        );
+    }
+
+    #[test]
+    fn parses_the_model_list() {
+        let body = r#"{"data": [
+            {"id": "a/free-tools:free", "context_length": 1000, "supported_parameters": ["tools", "max_tokens"]},
+            {"id": "b/paid", "supported_parameters": ["max_tokens"]},
+            {"id": "c/bare"}
+        ]}"#;
+        assert_eq!(
+            parse_models(body).unwrap(),
+            vec![
+                ModelInfo {
+                    id: "a/free-tools:free".into(),
+                    context_length: Some(1000),
+                    tools: true,
+                    free: true,
+                },
+                ModelInfo {
+                    id: "b/paid".into(),
+                    context_length: None,
+                    tools: false,
+                    free: false,
+                },
+                ModelInfo {
+                    id: "c/bare".into(),
+                    context_length: None,
+                    tools: false,
+                    free: false,
+                },
+            ]
         );
     }
 
