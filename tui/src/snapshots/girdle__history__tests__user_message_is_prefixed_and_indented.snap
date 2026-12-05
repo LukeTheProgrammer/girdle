@@ -1,0 +1,6 @@
+---
+source: tui/src/history.rs
+expression: "plain(&HistoryCell::User(\"fix the build\\nplease\".into()))"
+---
+› fix the build
+  please

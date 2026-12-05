@@ -19,6 +19,8 @@ pub enum AgentEvent {
         id: ToolCallId,
         name: String,
         input: Value,
+        /// A one-line, human-readable description of the call, such as `$ cargo test`.
+        summary: String,
     },
 
     /// A tool finished. `is_error` is true when the tool failed or the call was denied;

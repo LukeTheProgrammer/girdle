@@ -1,0 +1,11 @@
+---
+source: tui/src/history.rs
+expression: "plain(&HistoryCell::Tool\n{ summary: \"$ cargo test\".into(), output, is_error: false, })"
+---
+● $ cargo test
+  │ line 1
+  │ line 2
+  │ line 3
+  │ line 4
+  │ line 5
+  │ … 3 more lines

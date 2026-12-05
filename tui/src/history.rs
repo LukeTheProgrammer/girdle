@@ -1,0 +1,129 @@
+//! Finished pieces of the conversation, printed once into the terminal's scrollback.
+//!
+//! The inline viewport only shows what is still changing. Everything that is done (a user
+//! message, a finished reply, a tool result) becomes a [`HistoryCell`] and is written above
+//! the viewport, where the terminal keeps it like normal command output.
+
+use ratatui::style::{Style, Stylize};
+use ratatui::text::{Line, Span};
+
+/// How many lines of a tool's output are shown in the scrollback.
+const TOOL_OUTPUT_LINES: usize = 5;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HistoryCell {
+    /// Something the user sent.
+    User(String),
+    /// A finished piece of the assistant's reply.
+    Assistant(String),
+    /// A tool call and how it ended.
+    Tool {
+        summary: String,
+        output: String,
+        is_error: bool,
+    },
+    /// A turn that ended with an error.
+    Error(String),
+}
+
+impl HistoryCell {
+    /// The cell as styled lines, ending with a blank line to separate it from the next one.
+    pub fn to_lines(&self) -> Vec<Line<'static>> {
+        let mut lines = match self {
+            HistoryCell::User(text) => {
+                prefixed(text, Span::from("› ").cyan().bold(), Style::new().bold())
+            }
+            HistoryCell::Assistant(text) => text
+                .lines()
+                .map(|line| Line::from(line.to_owned()))
+                .collect(),
+            HistoryCell::Tool {
+                summary,
+                output,
+                is_error,
+            } => tool_lines(summary, output, *is_error),
+            HistoryCell::Error(message) => {
+                prefixed(message, Span::from("✗ ").red().bold(), Style::new().red())
+            }
+        };
+        lines.push(Line::default());
+        lines
+    }
+}
+
+/// Puts `prefix` before the first line and indents the rest to match.
+fn prefixed(text: &str, prefix: Span<'static>, style: Style) -> Vec<Line<'static>> {
+    let indent = " ".repeat(prefix.width());
+    text.lines()
+        .enumerate()
+        .map(|(i, line)| {
+            let lead = if i == 0 {
+                prefix.clone()
+            } else {
+                Span::from(indent.clone())
+            };
+            Line::from(vec![lead, Span::styled(line.to_owned(), style)])
+        })
+        .collect()
+}
+
+fn tool_lines(summary: &str, output: &str, is_error: bool) -> Vec<Line<'static>> {
+    let bullet = if is_error {
+        Span::from("● ").red()
+    } else {
+        Span::from("● ").green()
+    };
+    let mut lines = vec![Line::from(vec![
+        bullet,
+        Span::from(summary.to_owned()).bold(),
+    ])];
+
+    let output_lines: Vec<&str> = output.trim_end().lines().collect();
+    for line in output_lines.iter().take(TOOL_OUTPUT_LINES) {
+        lines.push(Line::from(format!("  │ {line}")).dim());
+    }
+    if output_lines.len() > TOOL_OUTPUT_LINES {
+        let more = output_lines.len() - TOOL_OUTPUT_LINES;
+        lines.push(Line::from(format!("  │ … {more} more lines")).dim());
+    }
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The cell's text without styles, one line per row.
+    fn plain(cell: &HistoryCell) -> String {
+        cell.to_lines()
+            .iter()
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn user_message_is_prefixed_and_indented() {
+        insta::assert_snapshot!(plain(&HistoryCell::User("fix the build\nplease".into())));
+    }
+
+    #[test]
+    fn tool_output_is_cut_to_a_preview() {
+        let output = (1..=8)
+            .map(|n| format!("line {n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        insta::assert_snapshot!(plain(&HistoryCell::Tool {
+            summary: "$ cargo test".into(),
+            output,
+            is_error: false,
+        }));
+    }
+
+    #[test]
+    fn error_is_marked() {
+        insta::assert_snapshot!(plain(&HistoryCell::Error(
+            "API error (overloaded_error): try again".into()
+        )));
+    }
+}

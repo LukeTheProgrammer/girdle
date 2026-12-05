@@ -1,0 +1,16 @@
+---
+source: tui/src/ui.rs
+expression: render(&app)
+---
+"The build fails because `parse` returns a     │ Tools                           "
+"Result that is never handled. I'll fix the    │ ✓ read src/main.rs              "
+"call site and run the tests again.            │ ✗ $ cargo build                 "
+"                                              │ ◌ edit src/main.rs              "
+"                                              │                                 "
+"                                              │                                 "
+"                                              │                                 "
+"                                              │                                 "
+"                                              │                                 "
+"╭ girdle · claude-opus-5-5 ────────────────────────────────────────────────────╮"
+"│ ›                                                                            │"
+"╰───────────────────────────────────────────────────────────────────── working ╯"

@@ -1,0 +1,5 @@
+---
+source: tui/src/history.rs
+expression: "plain(&HistoryCell::Error(\"API error (overloaded_error): try again\".into()))"
+---
+✗ API error (overloaded_error): try again

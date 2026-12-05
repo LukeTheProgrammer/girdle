@@ -267,10 +267,16 @@ impl Agent {
         name: &str,
         input: &Value,
     ) -> Result<(String, bool), TurnError> {
+        let tool = self.tools.iter().position(|tool| tool.name() == name);
+        let summary = match tool {
+            Some(index) => self.tools[index].summarize(input),
+            None => name.to_owned(),
+        };
         self.emit(AgentEvent::ToolStart {
             id: id.clone(),
             name: name.to_owned(),
             input: input.clone(),
+            summary: summary.clone(),
         })
         .await?;
 
@@ -281,12 +287,11 @@ impl Agent {
         {
             return Ok((json!({ "INVALID_JSON": raw }).to_string(), true));
         }
-        let Some(index) = self.tools.iter().position(|tool| tool.name() == name) else {
+        let Some(index) = tool else {
             return Ok((format!("There is no tool named {name}."), true));
         };
 
         if self.tools[index].needs_approval() {
-            let summary = self.tools[index].summarize(input);
             self.emit(AgentEvent::ApprovalNeeded {
                 id: id.clone(),
                 name: name.to_owned(),
@@ -575,6 +580,7 @@ mod tests {
                     id: "toolu_1".into(),
                     name: "shout".into(),
                     input: json!({ "text": "hey" }),
+                    summary: "shout {\"text\":\"hey\"}".into(),
                 },
                 AgentEvent::ApprovalNeeded {
                     id: "toolu_1".into(),

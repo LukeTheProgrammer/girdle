@@ -11,6 +11,9 @@ repository = "https://github.com/LukeTheProgrammer/girdle"
 # Shared dependency versions. Member crates opt in with `foo.workspace = true`.
 [workspace.dependencies]
 async-trait = "0.1"
+crossterm = "0.29"
+insta = "1"
+ratatui = { version = "0.30", features = ["crossterm_0_29", "unstable-rendered-line-info"] }
 reqwest = { version = "0.13", features = ["json"] }
 schemars = "1"
 serde = { version = "1", features = ["derive"] }

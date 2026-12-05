@@ -1,0 +1,16 @@
+---
+source: tui/src/ui.rs
+expression: "render(&App::new(\"claude-opus-5-5\"))"
+---
+"Type a message and press Enter. Ctrl-C quits. │ Tools                           "
+"                                              │                                 "
+"                                              │                                 "
+"                                              │                                 "
+"                                              │                                 "
+"                                              │                                 "
+"                                              │                                 "
+"                                              │                                 "
+"                                              │                                 "
+"╭ girdle · claude-opus-5-5 ────────────────────────────────────────────────────╮"
+"│ ›                                                                            │"
+"╰─────────────────────────────────────────────────────────────────────── ready ╯"
