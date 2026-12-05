@@ -71,6 +71,7 @@ async fn main() -> ExitCode {
         Command::ListSessions => list_sessions(&settings),
         Command::Auth(command) => auth::run_command(command, &settings).await,
         Command::Model(command) => model::run_command(command, settings).await,
+        Command::Env(command) => envs::run_command(command, settings),
         Command::Run(options) => run_app(options, settings).await,
     };
     match result {

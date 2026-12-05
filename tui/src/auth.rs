@@ -97,7 +97,7 @@ pub async fn run_command(command: AuthCommand, settings: &Settings) -> Result<()
 }
 
 /// Reads one line from standard input as the key.
-fn read_key_from_stdin() -> Result<SecretString, String> {
+pub fn read_key_from_stdin() -> Result<SecretString, String> {
     let mut line = String::new();
     std::io::stdin()
         .lock()

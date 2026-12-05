@@ -4,6 +4,7 @@ pub const USAGE: &str = "\
 Usage: girdle [options]
        girdle auth <login | set [<provider>] [--stdin] | status | delete [<provider>]>
        girdle model [show | set <model> [--provider <name>] | unset | list [--all]]
+       girdle env <list | show | create | delete | rename | default | allow | disallow | var | secret>
 
 Options:
   -c, --continue        Continue the latest session started in this directory
@@ -34,6 +35,21 @@ Model subcommands:
   model list [--all]    List OpenRouter models that support tools (free ones only,
                         unless --all)
 
+Environment subcommands (allow, disallow, show, var and secret act on the environment
+in use: the default one, or the one --env names):
+  env list              List environments; * marks the default
+  env show              Show the environment in use: folders, variables, secrets, settings
+  env create <name>     Add an environment
+  env delete <name>     Delete an environment, with its keys, secrets, sessions and usage
+  env rename <old> <new>
+  env default <name>    Make <name> the default environment
+  env allow [dir]       Let the environment use a folder (default: this one)
+  env disallow <dir>    Take a folder away
+  env var set <NAME> <value> | env var unset <NAME>
+                        Variables for the bash tool
+  env secret set <NAME> [--stdin] | env secret delete <NAME> | env secret list
+                        Secret variables for the bash tool, kept in the keyring
+
 Settings are read from ~/.girdle/settings.json (or $GIRDLE_SETTINGS). Command-line
 options win over environment variables, which win over the settings file.
 
@@ -59,6 +75,7 @@ pub enum Command {
     Run(RunOptions),
     Auth(AuthCommand),
     Model(ModelCommand),
+    Env(EnvCommand),
     ListSessions,
     Help,
 }
@@ -85,6 +102,23 @@ impl Default for RunOptions {
             provider: None,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnvCommand {
+    List,
+    Show,
+    Create { name: String },
+    Delete { name: String, yes: bool },
+    Rename { from: String, to: String },
+    Default { name: String },
+    Allow { dir: Option<String> },
+    Disallow { dir: String },
+    SetVar { name: String, value: String },
+    UnsetVar { name: String },
+    SetSecret { name: String, stdin: bool },
+    DeleteSecret { name: String },
+    ListSecrets,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -155,6 +189,10 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
             let _ = args.next();
             return parse_auth(args);
         }
+        Some("env") => {
+            let _ = args.next();
+            return parse_env(args.collect());
+        }
         Some("model") => {
             let _ = args.next();
             return parse_model(args);
@@ -182,6 +220,55 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
         }
     }
     Ok(Command::Run(options))
+}
+
+fn parse_env(args: Vec<String>) -> Result<Command, String> {
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    let yes = words.iter().any(|w| *w == "--yes" || *w == "-y");
+    let stdin = words.contains(&"--stdin");
+    let words: Vec<&str> = words
+        .into_iter()
+        .filter(|w| !matches!(*w, "--yes" | "-y" | "--stdin"))
+        .collect();
+    let one = |name: &str| name.to_owned();
+    let command = match words.as_slice() {
+        [] | ["show"] => EnvCommand::Show,
+        ["-h" | "--help"] => return Ok(Command::Help),
+        ["list"] => EnvCommand::List,
+        ["create", name] => EnvCommand::Create { name: one(name) },
+        ["delete", name] => EnvCommand::Delete {
+            name: one(name),
+            yes,
+        },
+        ["rename", from, to] => EnvCommand::Rename {
+            from: one(from),
+            to: one(to),
+        },
+        ["default", name] => EnvCommand::Default { name: one(name) },
+        ["allow"] => EnvCommand::Allow { dir: None },
+        ["allow", dir] => EnvCommand::Allow {
+            dir: Some(one(dir)),
+        },
+        ["disallow", dir] => EnvCommand::Disallow { dir: one(dir) },
+        ["var", "set", name, value] => EnvCommand::SetVar {
+            name: one(name),
+            value: one(value),
+        },
+        ["var", "unset", name] => EnvCommand::UnsetVar { name: one(name) },
+        ["secret", "set", name] => EnvCommand::SetSecret {
+            name: one(name),
+            stdin,
+        },
+        ["secret", "delete", name] => EnvCommand::DeleteSecret { name: one(name) },
+        ["secret", "list"] => EnvCommand::ListSecrets,
+        _ => {
+            return Err(format!(
+                "cannot understand `girdle env {}`; see girdle --help",
+                args.join(" ")
+            ));
+        }
+    };
+    Ok(Command::Env(command))
 }
 
 /// Fails if any arguments are left.
@@ -334,6 +421,44 @@ mod tests {
         assert!(parse_args(&["--resume"]).is_err());
         assert!(parse_args(&["--bogus"]).is_err());
         assert!(parse_args(&["auth", "bogus"]).is_err());
+    }
+
+    #[test]
+    fn parses_env_subcommands() {
+        let env = |list: &[&str]| match parse_args(&[&["env"], list].concat()) {
+            Ok(Command::Env(command)) => command,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(env(&[]), EnvCommand::Show);
+        assert_eq!(
+            env(&["create", "work"]),
+            EnvCommand::Create {
+                name: "work".into()
+            }
+        );
+        assert_eq!(
+            env(&["delete", "work", "--yes"]),
+            EnvCommand::Delete {
+                name: "work".into(),
+                yes: true
+            }
+        );
+        assert_eq!(env(&["allow"]), EnvCommand::Allow { dir: None });
+        assert_eq!(
+            env(&["var", "set", "AWS_PROFILE", "work"]),
+            EnvCommand::SetVar {
+                name: "AWS_PROFILE".into(),
+                value: "work".into()
+            }
+        );
+        assert_eq!(
+            env(&["secret", "set", "GH_TOKEN", "--stdin"]),
+            EnvCommand::SetSecret {
+                name: "GH_TOKEN".into(),
+                stdin: true
+            }
+        );
+        assert!(parse_args(&["env", "bogus"]).is_err());
     }
 
     #[test]

@@ -3,10 +3,18 @@
 
 use std::path::{Path, PathBuf};
 
+use std::io::{BufRead, IsTerminal, Write as _};
+
+use girdle_core::credentials::is_env_var_name;
 use girdle_core::session::SessionStore;
-use girdle_core::settings::{DEFAULT_ENVIRONMENT, EnvironmentConfig};
+use girdle_core::settings::{
+    DEFAULT_ENVIRONMENT, EnvironmentConfig, is_environment_name, shorten_home,
+};
 use girdle_core::usage::UsageStore;
-use girdle_core::{CredentialStore, Settings};
+use girdle_core::{CredentialStore, SavedTo, Settings};
+
+use crate::auth::{read_key_from_stdin, read_masked};
+use crate::cli::EnvCommand;
 
 /// The folder of the environment in use. Fails without a home directory.
 pub fn dir(settings: &Settings) -> Result<PathBuf, String> {
@@ -23,6 +31,14 @@ pub fn credentials(settings: &Settings) -> Result<CredentialStore, String> {
     ))
 }
 
+/// The key store of the environment `name`.
+pub fn credentials_for(settings: &Settings, name: &str) -> Result<CredentialStore, String> {
+    let dir = settings
+        .environment_dir_for(name)
+        .ok_or_else(|| "cannot find a home directory for ~/.girdle".to_owned())?;
+    Ok(CredentialStore::for_environment(name, &dir))
+}
+
 /// The usage record of the environment in use.
 pub fn usage(settings: &Settings) -> UsageStore {
     UsageStore::in_dir(settings.environment_dir().as_deref())
@@ -31,6 +47,319 @@ pub fn usage(settings: &Settings) -> UsageStore {
 /// The saved sessions of the environment in use.
 pub fn sessions(settings: &Settings) -> Result<SessionStore, String> {
     Ok(SessionStore::new(dir(settings)?.join("sessions")))
+}
+
+/// Runs a `girdle env ...` subcommand.
+pub fn run_command(command: EnvCommand, mut settings: Settings) -> Result<(), String> {
+    let current = settings.environment_name().to_owned();
+    match command {
+        EnvCommand::List => {
+            let default = settings.file().default_environment_name().to_owned();
+            for env in &settings.file().environments {
+                let marker = if env.name == default { "*" } else { " " };
+                let folders = match env.folders.len() {
+                    0 => "no folders yet".to_owned(),
+                    1 => env.folders[0].clone(),
+                    n => format!("{} and {} more", env.folders[0], n - 1),
+                };
+                println!("{marker} {:<16} {folders}", env.name);
+            }
+            Ok(())
+        }
+        EnvCommand::Show => {
+            show(&settings);
+            Ok(())
+        }
+        EnvCommand::Create { name } => {
+            check_name(&name)?;
+            if settings.file().environment(&name).is_some() {
+                return Err(format!("there is already an environment named {name:?}"));
+            }
+            settings
+                .update_file(|file| file.environments.push(EnvironmentConfig::new(&name)))
+                .map_err(|err| err.to_string())?;
+            println!(
+                "Created {name}. Add keys with `girdle auth set --env {name} <provider>`, and \
+                 folders with `girdle env allow --env {name} <dir>`."
+            );
+            Ok(())
+        }
+        EnvCommand::Delete { name, yes } => {
+            let Some(env) = settings.file().environment(&name).cloned() else {
+                return Err(format!("there is no environment named {name:?}"));
+            };
+            if name == settings.file().default_environment_name() {
+                return Err(format!(
+                    "{name} is the default environment; make another one the default first \
+                     (`girdle env default <name>`)"
+                ));
+            }
+            if !yes && !std::io::stdin().is_terminal() {
+                return Err(format!("add --yes to delete {name} without being asked"));
+            }
+            if !yes
+                && !confirm(&format!(
+                    "Delete {name} with its keys, secrets, saved sessions and usage record?"
+                ))?
+            {
+                println!("Nothing deleted.");
+                return Ok(());
+            }
+            credentials_for(&settings, &name)?
+                .delete_everything(&env.secrets)
+                .map_err(|err| err.to_string())?;
+            if let Some(dir) = settings.environment_dir_for(&name)
+                && dir.exists()
+            {
+                std::fs::remove_dir_all(&dir)
+                    .map_err(|err| format!("cannot delete {}: {err}", dir.display()))?;
+            }
+            settings
+                .update_file(|file| file.environments.retain(|e| e.name != name))
+                .map_err(|err| err.to_string())?;
+            println!("Deleted {name}.");
+            Ok(())
+        }
+        EnvCommand::Rename { from, to } => {
+            check_name(&to)?;
+            let Some(env) = settings.file().environment(&from).cloned() else {
+                return Err(format!("there is no environment named {from:?}"));
+            };
+            if settings.file().environment(&to).is_some() {
+                return Err(format!("there is already an environment named {to:?}"));
+            }
+            // The folder (with any fallback key file) first, then the keyring entries.
+            if let (Some(old), Some(new)) = (
+                settings.environment_dir_for(&from),
+                settings.environment_dir_for(&to),
+            ) && old.exists()
+            {
+                move_dir(&old, &new)
+                    .map_err(|err| format!("cannot move {}: {err}", old.display()))?;
+            }
+            let old_keys = credentials_for(&settings, &from)?;
+            old_keys
+                .copy_to(&credentials_for(&settings, &to)?, &env.secrets)
+                .map_err(|err| err.to_string())?;
+            settings
+                .update_file(|file| {
+                    if let Some(env) = file.environment_mut(&from) {
+                        env.name = to.clone();
+                    }
+                    if file.default_environment.as_deref() == Some(from.as_str()) {
+                        file.default_environment = Some(to.clone());
+                    }
+                })
+                .map_err(|err| err.to_string())?;
+            let _ = old_keys.delete_everything(&env.secrets);
+            println!("Renamed {from} to {to}.");
+            Ok(())
+        }
+        EnvCommand::Default { name } => {
+            if settings.file().environment(&name).is_none() {
+                return Err(format!("there is no environment named {name:?}"));
+            }
+            settings
+                .update_file(|file| file.default_environment = Some(name.clone()))
+                .map_err(|err| err.to_string())?;
+            println!("{name} is now the default environment.");
+            Ok(())
+        }
+        EnvCommand::Allow { dir } => {
+            let folder = allow_folder(&mut settings, dir.as_deref().unwrap_or("."))?;
+            println!("{current} may now use {folder} and everything in it.");
+            Ok(())
+        }
+        EnvCommand::Disallow { dir } => {
+            let target = canonical(&dir)?;
+            let mut removed = false;
+            settings
+                .update_environment(|env| {
+                    let before = env.folders.len();
+                    env.folders.retain(|folder| {
+                        let path = girdle_core::settings::expand_home(folder);
+                        std::fs::canonicalize(&path).unwrap_or(path) != target
+                    });
+                    removed = env.folders.len() != before;
+                })
+                .map_err(|err| err.to_string())?;
+            if removed {
+                println!("{current} may no longer use {}.", shorten_home(&target));
+            } else {
+                println!(
+                    "{} was not one of {current}'s folders.",
+                    shorten_home(&target)
+                );
+            }
+            Ok(())
+        }
+        EnvCommand::SetVar { name, value } => {
+            check_var_name(&name)?;
+            settings
+                .update_environment(|env| {
+                    env.env.insert(name.clone(), value);
+                })
+                .map_err(|err| err.to_string())?;
+            println!("Set {name} for bash commands in {current}.");
+            Ok(())
+        }
+        EnvCommand::UnsetVar { name } => {
+            settings
+                .update_environment(|env| {
+                    env.env.remove(&name);
+                })
+                .map_err(|err| err.to_string())?;
+            println!("Removed {name} from {current}.");
+            Ok(())
+        }
+        EnvCommand::SetSecret { name, stdin } => {
+            check_var_name(&name)?;
+            let value = if stdin || !std::io::stdin().is_terminal() {
+                read_key_from_stdin()?
+            } else {
+                read_masked(&name)?
+            };
+            let saved = credentials(&settings)?
+                .save_secret(&name, &value)
+                .map_err(|err| err.to_string())?;
+            settings
+                .update_environment(|env| {
+                    if !env.secrets.contains(&name) {
+                        env.secrets.push(name.clone());
+                    }
+                })
+                .map_err(|err| err.to_string())?;
+            let place = match saved {
+                SavedTo::Keyring => "the OS keyring".to_owned(),
+                SavedTo::FallbackFile { path, .. } => path.display().to_string(),
+            };
+            println!("Saved {name} for bash commands in {current}, in {place}.");
+            Ok(())
+        }
+        EnvCommand::DeleteSecret { name } => {
+            credentials(&settings)?
+                .delete_secret(&name)
+                .map_err(|err| err.to_string())?;
+            settings
+                .update_environment(|env| env.secrets.retain(|s| *s != name))
+                .map_err(|err| err.to_string())?;
+            println!("Deleted {name} from {current}.");
+            Ok(())
+        }
+        EnvCommand::ListSecrets => {
+            let secrets = settings
+                .environment()
+                .map(|env| env.secrets.clone())
+                .unwrap_or_default();
+            if secrets.is_empty() {
+                println!("{current} has no secrets.");
+            }
+            for name in secrets {
+                println!("{name}");
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Prints the environment in use.
+fn show(settings: &Settings) {
+    let name = settings.environment_name();
+    let default = settings.is_default_environment();
+    println!(
+        "Environment: {name}{}",
+        if default { " (default)" } else { "" }
+    );
+    let Some(env) = settings.environment() else {
+        return;
+    };
+    if env.folders.is_empty() {
+        println!("Folders:     none yet (`girdle env allow` adds this folder)");
+    } else {
+        println!("Folders:     {}", env.folders.join(", "));
+    }
+    for (key, value) in [
+        ("Provider", &env.provider),
+        ("Model", &env.model),
+        ("Base URL", &env.base_url),
+        ("Effort", &env.effort),
+    ] {
+        if let Some(value) = value {
+            println!("{:<12} {value}", format!("{key}:"));
+        }
+    }
+    if !env.env.is_empty() {
+        let vars: Vec<String> = env.env.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        println!("Variables:   {}", vars.join(", "));
+    }
+    if !env.secrets.is_empty() {
+        println!("Secrets:     {}", env.secrets.join(", "));
+    }
+    if !env.sandbox_paths.is_empty() {
+        println!("Sandbox:     {}", env.sandbox_paths.join(", "));
+    }
+    if let Some(dir) = settings.environment_dir() {
+        println!("Files:       {}", dir.display());
+    }
+}
+
+/// Adds `dir` to the folders of the environment in use. Returns it as written.
+pub fn allow_folder(settings: &mut Settings, dir: &str) -> Result<String, String> {
+    let path = canonical(dir)?;
+    if !path.is_dir() {
+        return Err(format!("{} is not a folder", path.display()));
+    }
+    let folder = shorten_home(&path);
+    let entry = folder.clone();
+    settings
+        .update_environment(|env| {
+            if !env.folders.contains(&entry) {
+                env.folders.push(entry);
+            }
+        })
+        .map_err(|err| err.to_string())?;
+    Ok(folder)
+}
+
+/// `dir` as an absolute path with symlinks resolved, `~` expanded.
+fn canonical(dir: &str) -> Result<PathBuf, String> {
+    let path = girdle_core::settings::expand_home(dir);
+    std::fs::canonicalize(&path).map_err(|err| format!("cannot find {}: {err}", path.display()))
+}
+
+fn check_name(name: &str) -> Result<(), String> {
+    if is_environment_name(name) {
+        Ok(())
+    } else {
+        Err(format!(
+            "{name:?} is not a valid environment name: use letters, digits, - and _"
+        ))
+    }
+}
+
+fn check_var_name(name: &str) -> Result<(), String> {
+    if is_env_var_name(name) {
+        Ok(())
+    } else {
+        Err(format!(
+            "{name:?} is not a valid variable name: use letters, digits and _"
+        ))
+    }
+}
+
+/// Asks a yes-or-no question on the terminal. No terminal means no.
+pub fn confirm(question: &str) -> Result<bool, String> {
+    if !std::io::stdin().is_terminal() {
+        return Ok(false);
+    }
+    eprint!("{question} [y/N] ");
+    let _ = std::io::stderr().flush();
+    let mut answer = String::new();
+    std::io::stdin()
+        .lock()
+        .read_line(&mut answer)
+        .map_err(|err| format!("cannot read the answer: {err}"))?;
+    Ok(matches!(answer.trim(), "y" | "Y" | "yes" | "Yes"))
 }
 
 /// On the first run with environments, creates the `default` environment and moves the
@@ -162,6 +491,28 @@ fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
 mod tests {
     use super::*;
     use girdle_core::SecretString;
+
+    #[test]
+    fn allow_folder_adds_it_once_to_the_environment_in_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(
+            &path,
+            r#"{"default_environment":"a","environments":[{"name":"a"},{"name":"b"}]}"#,
+        )
+        .unwrap();
+        let project = dir.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let mut settings = Settings::load_from(&path).unwrap();
+        settings.select_environment(Some("b")).unwrap();
+        let folder = allow_folder(&mut settings, project.to_str().unwrap()).unwrap();
+        allow_folder(&mut settings, project.to_str().unwrap()).unwrap();
+
+        let saved = Settings::load_from(&path).unwrap();
+        assert_eq!(saved.file().environment("b").unwrap().folders, vec![folder]);
+        assert!(saved.file().environment("a").unwrap().folders.is_empty());
+        assert!(allow_folder(&mut settings, "/definitely/not/here").is_err());
+    }
 
     #[test]
     fn migrate_moves_keys_sessions_and_usage_into_the_default_environment_once() {
