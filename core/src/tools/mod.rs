@@ -18,7 +18,7 @@ use crate::tool::{Tool, ToolError};
 
 /// The default tool set, with no folder restrictions.
 pub fn default_tools() -> Vec<Box<dyn Tool>> {
-    tools_for(FolderAccess::unrestricted(), Bash)
+    tools_for(FolderAccess::unrestricted(), Bash::new())
 }
 
 /// The tool set for an environment: file tools limited to `access`, and `bash`.
@@ -83,7 +83,7 @@ impl FolderAccess {
         let cwd = std::env::current_dir().ok();
         let candidate = resolve_candidate(raw_path, cwd.as_deref());
         let resolved = canonicalize_best_effort(&candidate).unwrap_or(candidate);
-        if self.allows(&resolved) {
+        if self.allows(&resolved) || is_bash_log(&resolved) {
             Ok(())
         } else {
             Err(ToolError::Failed(format!(
@@ -93,6 +93,18 @@ impl FolderAccess {
             )))
         }
     }
+}
+
+/// Whether `path` is one of the files where the bash tool saves long output, which the
+/// model is told to read.
+fn is_bash_log(path: &Path) -> bool {
+    let temp = std::env::temp_dir();
+    let temp = canonicalize_best_effort(&temp).unwrap_or(temp);
+    path.parent() == Some(temp.as_path())
+        && path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("girdle-bash-") && name.ends_with(".log"))
 }
 
 /// Checks whether `raw_path` resolves outside `workspace_root`.

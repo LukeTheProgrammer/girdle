@@ -14,6 +14,7 @@ pub mod event;
 pub mod oauth;
 pub mod openai;
 pub mod provider;
+pub mod sandbox;
 pub mod secret;
 pub mod session;
 pub mod settings;

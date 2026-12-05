@@ -6,11 +6,12 @@ use std::path::{Path, PathBuf};
 use std::io::{BufRead, IsTerminal, Write as _};
 
 use girdle_core::credentials::is_env_var_name;
+use girdle_core::sandbox::{self, Fence};
 use girdle_core::session::SessionStore;
 use girdle_core::settings::{
     DEFAULT_ENVIRONMENT, EnvironmentConfig, is_environment_name, shorten_home,
 };
-use girdle_core::tools::FolderAccess;
+use girdle_core::tools::{Bash, FolderAccess};
 use girdle_core::usage::UsageStore;
 use girdle_core::{CredentialStore, SavedTo, Settings};
 
@@ -294,6 +295,52 @@ pub fn check_folder(settings: &mut Settings) -> Result<FolderAccess, String> {
         "the {name} environment may not use {place}. Allow it with `girdle env allow --env \
          {name}`, or choose another environment with --env."
     ))
+}
+
+/// The bash tool for the environment in use: its variables and secrets, inside a fence
+/// that limits commands to its folders where the system supports one. Also returns notes
+/// for the user, such as a secret that could not be loaded or a missing fence.
+pub fn bash_tool(
+    settings: &Settings,
+    access: &FolderAccess,
+) -> Result<(Bash, Vec<String>), String> {
+    let mut notes = Vec::new();
+    let env = settings.environment().cloned().unwrap_or_default();
+    let mut bash = Bash::new().with_env(env.env.clone());
+
+    if !env.secrets.is_empty() {
+        let store = credentials(settings)?;
+        for name in &env.secrets {
+            match store.load_secret(name) {
+                Ok(Some(value)) => bash = bash.with_secret(name, value),
+                Ok(None) => notes.push(format!(
+                    "The secret {name} is not stored; set it with `girdle env secret set {name}`."
+                )),
+                Err(err) => notes.push(format!("Could not load the secret {name}: {err}")),
+            }
+        }
+    }
+
+    if !sandbox::is_supported() {
+        notes.push(
+            "Bash commands are not fenced: this system has no Landlock. They start in the \
+             environment's folder and still need your approval."
+                .to_owned(),
+        );
+        return Ok((bash, notes));
+    }
+    let launcher = std::env::current_exe()
+        .map_err(|err| format!("cannot find Girdle's own program: {err}"))?;
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let mut read_write = access.folders().to_vec();
+    read_write.extend(env.sandbox_path_list());
+    read_write.extend(sandbox::default_read_write(home.as_deref()));
+    let fence = Fence {
+        launcher,
+        read_write,
+        read_only: sandbox::default_read_only(home.as_deref()),
+    };
+    Ok((bash.with_fence(fence), notes))
 }
 
 /// Prints the environment in use.

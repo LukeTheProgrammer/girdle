@@ -47,8 +47,14 @@ const VIEWPORT_HEIGHT: u16 = 12;
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let parsed = cli::split_env(std::env::args().skip(1).collect())
-        .and_then(|(env, args)| Ok((env, cli::parse(args)?)));
+    // Girdle's binary doubles as the fence around bash commands; see girdle_core::sandbox.
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    if raw.first().map(String::as_str) == Some(girdle_core::sandbox::SANDBOX_ARG) {
+        eprintln!("girdle: {}", girdle_core::sandbox::exec_fenced(&raw[1..]));
+        return ExitCode::from(126);
+    }
+
+    let parsed = cli::split_env(raw).and_then(|(env, args)| Ok((env, cli::parse(args)?)));
     let (env, command) = match parsed {
         Ok(parsed) => parsed,
         Err(message) => {
@@ -129,12 +135,16 @@ async fn run_app(options: RunOptions, mut settings: Settings) -> Result<(), Stri
     let session_path = conversation.session.as_ref().map(|s| s.path().to_owned());
 
     let access = envs::check_folder(&mut settings)?;
-    let tools = tools::tools_for(access, tools::Bash);
+    let (bash, bash_notes) = envs::bash_tool(&settings, &access)?;
+    let tools = tools::tools_for(access, bash);
     let mut app = App::new(config.model.clone());
     app.environment = Some(settings.environment_name().to_owned());
     if let Some(id) = &resumed {
         app.show_transcript(transcript(&conversation.history, &tools));
         app.notice(format!("Resumed session {id}."));
+    }
+    for note in bash_notes {
+        app.notice(note);
     }
     if resolved.is_none() {
         app.authenticated = false;

@@ -149,6 +149,11 @@ pub fn spawn_agent(
     if let Some(secret) = client.as_ref().and_then(Provider::secret) {
         push_unique_secret(&mut known_secrets, secret);
     }
+    for tool in &tools {
+        for secret in tool.secrets() {
+            push_unique_secret(&mut known_secrets, &secret);
+        }
+    }
     for var in SCRUBBED_ENV_VARS {
         if let Ok(val) = std::env::var(var)
             && !val.trim().is_empty()

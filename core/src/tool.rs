@@ -50,6 +50,12 @@ pub trait Tool: Send + Sync {
         false
     }
 
+    /// Secret values this tool hands to the commands it runs, so the agent can hide them
+    /// from tool output and errors.
+    fn secrets(&self) -> Vec<crate::secret::SecretString> {
+        Vec::new()
+    }
+
     /// Whether a specific call with `input` requires user approval before running.
     fn needs_approval_for(&self, input: &Value) -> bool {
         let _ = input;

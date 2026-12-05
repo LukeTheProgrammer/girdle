@@ -9,6 +9,8 @@ use serde_json::Value;
 use tokio::process::Command;
 
 use super::{str_field, truncate_middle};
+use crate::sandbox::Fence;
+use crate::secret::SecretString;
 use crate::tool::{Tool, ToolError, ToolOutput, schema_for};
 
 const DEFAULT_TIMEOUT_SECS: u64 = 120;
@@ -29,8 +31,80 @@ pub const SCRUBBED_ENV_VARS: &[&str] = &[
 ];
 
 /// Runs a shell command with `bash -c`.
+///
+/// Commands get the environment's variables and secrets, never the provider keys, and run
+/// inside its [`Fence`] where the system supports one.
 #[derive(Debug, Clone, Default)]
-pub struct Bash;
+pub struct Bash {
+    env: Vec<(String, String)>,
+    secrets: Vec<(String, SecretString)>,
+    fence: Option<Fence>,
+}
+
+impl Bash {
+    pub fn new() -> Self {
+        Bash::default()
+    }
+
+    /// Adds variables to every command's environment.
+    pub fn with_env(mut self, vars: impl IntoIterator<Item = (String, String)>) -> Self {
+        self.env.extend(vars);
+        self
+    }
+
+    /// Adds a secret variable to every command's environment.
+    pub fn with_secret(mut self, name: impl Into<String>, value: SecretString) -> Self {
+        self.secrets.push((name.into(), value));
+        self
+    }
+
+    /// Runs every command inside `fence`.
+    pub fn with_fence(mut self, fence: Fence) -> Self {
+        self.fence = Some(fence);
+        self
+    }
+
+    /// Whether commands run inside a fence.
+    pub fn is_fenced(&self) -> bool {
+        self.fence.is_some()
+    }
+
+    /// The `bash -c` command, inside the fence if there is one, with provider keys removed
+    /// and the environment's variables added.
+    fn build_command(&self, script: &str) -> Command {
+        let mut command = match &self.fence {
+            Some(fence) => {
+                let mut command = Command::new(&fence.launcher);
+                command.args(fence.args("bash", &["-c", script]));
+                command
+            }
+            None => {
+                let mut command = Command::new("bash");
+                command.arg("-c").arg(script);
+                command
+            }
+        };
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            // If this future is dropped (timeout or cancel), bash itself is killed.
+            .kill_on_drop(true);
+        for var in SCRUBBED_ENV_VARS {
+            command.env_remove(var);
+        }
+        for (name, value) in &self.env {
+            command.env(name, value);
+        }
+        for (name, value) in &self.secrets {
+            command.env(name, value.expose());
+        }
+        // Start bash in a new process group, so everything it starts can be killed together.
+        #[cfg(unix)]
+        command.process_group(0);
+        command
+    }
+}
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -62,6 +136,13 @@ impl Tool for Bash {
         true
     }
 
+    fn secrets(&self) -> Vec<SecretString> {
+        self.secrets
+            .iter()
+            .map(|(_, value)| value.clone())
+            .collect()
+    }
+
     fn summarize(&self, input: &Value) -> String {
         format!("$ {}", str_field(input, "command"))
     }
@@ -70,7 +151,7 @@ impl Tool for Bash {
         let input: BashInput = serde_json::from_value(input)?;
         let timeout = Duration::from_secs(input.timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS));
 
-        let mut command = build_command(&input.command);
+        let mut command = self.build_command(&input.command);
 
         let child = command
             .spawn()
@@ -106,26 +187,6 @@ impl Tool for Bash {
             None => Err(ToolError::Failed(format!("{text}\n[killed by a signal]"))),
         }
     }
-}
-
-/// Builds the `bash -c` command with provider secret env vars scrubbed.
-fn build_command(script: &str) -> Command {
-    let mut command = Command::new("bash");
-    command
-        .arg("-c")
-        .arg(script)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        // If this future is dropped (timeout or cancel), bash itself is killed.
-        .kill_on_drop(true);
-    for var in SCRUBBED_ENV_VARS {
-        command.env_remove(var);
-    }
-    // Start bash in a new process group, so everything it starts can be killed together.
-    #[cfg(unix)]
-    command.process_group(0);
-    command
 }
 
 /// Cuts long output to its start and end, saving the full text to a log file first.
@@ -189,13 +250,16 @@ mod tests {
 
     #[tokio::test]
     async fn returns_stdout() {
-        let output = Bash.run(json!({ "command": "echo hi" })).await.unwrap();
+        let output = Bash::new()
+            .run(json!({ "command": "echo hi" }))
+            .await
+            .unwrap();
         assert_eq!(output, "hi\n");
     }
 
     #[tokio::test]
     async fn failure_includes_stderr_and_exit_code() {
-        let err = Bash
+        let err = Bash::new()
             .run(json!({ "command": "echo oops >&2; exit 3" }))
             .await
             .unwrap_err();
@@ -208,7 +272,7 @@ mod tests {
 
     #[tokio::test]
     async fn times_out() {
-        let err = Bash
+        let err = Bash::new()
             .run(json!({ "command": "sleep 5", "timeout_secs": 1 }))
             .await
             .unwrap_err();
@@ -217,7 +281,7 @@ mod tests {
 
     #[tokio::test]
     async fn long_output_keeps_the_end_and_saves_a_log() {
-        let output = Bash
+        let output = Bash::new()
             .run(json!({ "command": "seq 1 20000; echo THE END" }))
             .await
             .unwrap();
@@ -252,7 +316,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let pid_file = dir.path().join("pid");
         let command = format!("sleep 30 & echo $! > {}; wait", pid_file.display());
-        let err = Bash
+        let err = Bash::new()
             .run(json!({ "command": command, "timeout_secs": 1 }))
             .await
             .unwrap_err();
@@ -269,9 +333,22 @@ mod tests {
         panic!("background sleep {pid} is still running");
     }
 
+    #[tokio::test]
+    async fn environment_variables_and_secrets_reach_the_command() {
+        let bash = Bash::new()
+            .with_env([("AWS_PROFILE".to_owned(), "work".to_owned())])
+            .with_secret("GH_TOKEN", SecretString::new("ghp_secret"));
+        assert_eq!(bash.secrets(), vec![SecretString::new("ghp_secret")]);
+        let output = bash
+            .run(json!({ "command": "echo $AWS_PROFILE $GH_TOKEN" }))
+            .await
+            .unwrap();
+        assert!(output.starts_with("work ghp_secret"), "{output}");
+    }
+
     #[test]
     fn scrubs_provider_api_key_env_vars() {
-        let cmd = build_command("env");
+        let cmd = Bash::new().build_command("env");
         let removed: Vec<&str> = cmd
             .as_std()
             .get_envs()
