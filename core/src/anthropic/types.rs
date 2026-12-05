@@ -21,6 +21,15 @@ pub struct Message {
     pub content: Vec<ContentBlock>,
 }
 
+impl ContentBlock {
+    /// True for a `compaction` block that holds a summary. A block whose `content` is
+    /// `null` means no summary was written, and the API ignores it.
+    pub fn is_compaction(&self) -> bool {
+        matches!(self, ContentBlock::Other(value)
+            if value["type"] == "compaction" && value["content"].is_string())
+    }
+}
+
 impl Message {
     /// A user message holding plain text.
     pub fn user_text(text: impl Into<String>) -> Self {
@@ -75,6 +84,8 @@ pub enum StopReason {
     StopSequence,
     PauseTurn,
     Refusal,
+    /// The API paused after writing a compaction summary.
+    Compaction,
     #[serde(other)]
     Other,
 }
@@ -91,26 +102,70 @@ pub struct ToolDefinition {
 }
 
 /// The body of a `POST /v1/messages` request.
+///
+/// It borrows everything it sends, so building a request never copies the conversation.
 #[derive(Debug, Clone, Serialize)]
-pub struct MessagesRequest {
-    pub model: String,
+pub struct MessagesRequest<'a> {
+    pub model: &'a str,
     pub max_tokens: u32,
-    pub system: String,
-    pub messages: Vec<Message>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub tools: Vec<ToolDefinition>,
-    pub output_config: OutputConfig,
+    pub system: &'a str,
+    pub messages: &'a [Message],
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    pub tools: &'a [ToolDefinition],
+    pub output_config: OutputConfig<'a>,
     /// Caches the longest reusable prefix of the request automatically.
     pub cache_control: CacheControl,
     /// Lets the API retry a declined request on a fallback model it picks.
     pub fallbacks: &'static str,
+    pub context_management: ContextManagement,
     pub stream: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct OutputConfig {
+pub struct OutputConfig<'a> {
     /// How hard the model thinks: `low`, `medium`, `high`, `xhigh` or `max`.
-    pub effort: String,
+    pub effort: &'a str,
+}
+
+/// Server-side context management. Girdle uses it only for compaction: once a request's
+/// input passes a threshold, the API summarizes the earlier conversation into a
+/// `compaction` block at the start of the reply, and ignores everything before that block
+/// from then on.
+#[derive(Debug, Clone, Serialize)]
+pub struct ContextManagement {
+    pub edits: Vec<ContextEdit>,
+}
+
+impl ContextManagement {
+    /// Compact once a request's input reaches `input_tokens` (at least 50,000).
+    pub fn compact_at(input_tokens: u32) -> Self {
+        ContextManagement {
+            edits: vec![ContextEdit {
+                kind: "compact_20260112",
+                trigger: Trigger {
+                    kind: "input_tokens",
+                    value: input_tokens.max(MIN_COMPACTION_TRIGGER),
+                },
+            }],
+        }
+    }
+}
+
+/// The smallest compaction threshold the API accepts.
+pub const MIN_COMPACTION_TRIGGER: u32 = 50_000;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ContextEdit {
+    #[serde(rename = "type")]
+    pub kind: &'static str,
+    pub trigger: Trigger,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Trigger {
+    #[serde(rename = "type")]
+    pub kind: &'static str,
+    pub value: u32,
 }
 
 #[derive(Debug, Clone, Serialize)]

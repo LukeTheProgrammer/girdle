@@ -60,6 +60,11 @@ pub enum Delta {
     InputJsonDelta {
         partial_json: String,
     },
+    /// The summary of a `compaction` block, sent whole in one delta.
+    CompactionDelta {
+        #[serde(default)]
+        content: Option<String>,
+    },
     #[serde(other)]
     Unknown,
 }
@@ -195,6 +200,18 @@ fn apply_delta(partial: &mut PartialBlock, delta: &Delta) {
         (ContentBlock::ToolUse { .. }, Delta::InputJsonDelta { partial_json }) => {
             partial.input_json.push_str(partial_json)
         }
+        (
+            ContentBlock::Other(block),
+            Delta::CompactionDelta {
+                content: Some(more),
+            },
+        ) if block["type"] == "compaction" => {
+            let summary = match block["content"].as_str() {
+                Some(so_far) => format!("{so_far}{more}"),
+                None => more.clone(),
+            };
+            block["content"] = Value::String(summary);
+        }
         // A delta for a block kind this code does not track: the block keeps its start value.
         _ => {}
     }
@@ -276,6 +293,22 @@ mod tests {
             &message.content[0],
             ContentBlock::ToolUse { input, .. } if input == &json!({})
         ));
+    }
+
+    #[test]
+    fn compaction_summary_is_filled_in_from_its_delta() {
+        let message = build(&[
+            json!({"type": "content_block_start", "index": 0, "content_block": {"type": "compaction", "content": null}}),
+            json!({"type": "content_block_delta", "index": 0, "delta": {"type": "compaction_delta", "content": "Summary: fixed the build."}}),
+            json!({"type": "content_block_stop", "index": 0}),
+        ]);
+        assert_eq!(
+            message.content,
+            vec![ContentBlock::Other(
+                json!({"type": "compaction", "content": "Summary: fixed the build."})
+            )]
+        );
+        assert!(message.content[0].is_compaction());
     }
 
     #[test]

@@ -9,9 +9,11 @@
 pub mod agent;
 pub mod anthropic;
 pub mod event;
+pub mod session;
 pub mod tool;
 pub mod tools;
+pub mod transcript;
 
-pub use agent::{AgentConfig, AgentHandle, spawn_agent};
+pub use agent::{AgentConfig, AgentHandle, Conversation, spawn_agent};
 pub use event::{AgentEvent, ToolCallId, UserCommand};
 pub use tool::{Tool, ToolError, ToolOutput, schema_for};

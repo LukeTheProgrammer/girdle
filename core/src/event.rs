@@ -47,6 +47,13 @@ pub enum AgentEvent {
     /// stopped.
     TurnCancelled,
 
+    /// The API summarized the earlier conversation to keep it within the context window.
+    Compacted,
+
+    /// Something the user should know that did not stop the turn, such as a failure to save
+    /// the session.
+    Warning(String),
+
     /// Something went wrong that ended the turn early, such as a failed API request.
     Error(String),
 }

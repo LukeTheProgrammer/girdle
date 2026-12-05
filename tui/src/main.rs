@@ -5,62 +5,164 @@
 //! finished message is printed above it into the terminal's normal scrollback.
 
 mod app;
+mod cli;
 mod history;
 mod input;
 mod text;
 mod ui;
 
 use std::io::stdout;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
 use crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste, Event};
 use crossterm::execute;
 use girdle_core::anthropic::Client;
-use girdle_core::{AgentConfig, AgentHandle, UserCommand, spawn_agent, tools};
+use girdle_core::session::{Session, SessionStore};
+use girdle_core::transcript::transcript;
+use girdle_core::{AgentConfig, AgentHandle, Conversation, UserCommand, spawn_agent, tools};
 use ratatui::widgets::{Paragraph, Widget, Wrap};
 use ratatui::{DefaultTerminal, TerminalOptions, Viewport};
 use tokio::sync::mpsc;
 
 use app::{Action, App};
+use cli::{Command, Resume};
 
 /// Rows the inline viewport takes at the bottom of the terminal.
 const VIEWPORT_HEIGHT: u16 = 12;
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    // Check the setup before taking over the terminal, so errors print normally.
-    let client = match Client::from_env() {
-        Ok(client) => client,
-        Err(err) => {
-            eprintln!("girdle: {err}");
-            return ExitCode::FAILURE;
+    let command = match cli::parse(std::env::args().skip(1)) {
+        Ok(command) => command,
+        Err(message) => {
+            eprintln!("girdle: {message}\n\n{}", cli::USAGE);
+            return ExitCode::from(2);
         }
     };
-    let config = AgentConfig::from_env();
-    let app = App::new(config.model.clone());
-    let agent = spawn_agent(client, config, tools::default_tools());
-
-    let result = match TerminalGuard::new() {
-        Ok((guard, mut terminal)) => {
-            let result = run(&mut terminal, app, agent).await;
-            // Clear the viewport so the shell prompt comes back below the conversation.
-            let _ = terminal.clear();
-            drop(guard);
-            result
+    let result = match command {
+        Command::Help => {
+            println!("{}", cli::USAGE);
+            Ok(())
         }
-        Err(err) => Err(std::io::Error::other(format!(
-            "cannot set up the terminal: {err}"
-        ))),
+        Command::ListSessions => list_sessions(),
+        Command::Run { resume, save } => run_app(resume, save).await,
     };
-
     match result {
         Ok(()) => ExitCode::SUCCESS,
-        Err(err) => {
-            eprintln!("girdle: {err}");
+        Err(message) => {
+            eprintln!("girdle: {message}");
             ExitCode::FAILURE
         }
     }
+}
+
+/// Sets everything up, runs the TUI, and says how to resume afterwards.
+async fn run_app(resume: Resume, save: bool) -> Result<(), String> {
+    // Check the setup before taking over the terminal, so errors print normally.
+    let client = Client::from_env().map_err(|err| err.to_string())?;
+    let config = AgentConfig::from_env();
+    let (conversation, resumed) = open_conversation(&resume, save, &config.model)?;
+    let session_path = conversation.session.as_ref().map(|s| s.path().to_owned());
+
+    let tools = tools::default_tools();
+    let mut app = App::new(config.model.clone());
+    if let Some(id) = &resumed {
+        app.show_transcript(transcript(&conversation.history, &tools));
+        app.notice(format!("Resumed session {id}."));
+    }
+    let agent = spawn_agent(client, config, tools, conversation);
+
+    let (guard, mut terminal) =
+        TerminalGuard::new().map_err(|err| format!("cannot set up the terminal: {err}"))?;
+    let result = run(&mut terminal, app, agent).await;
+    // Clear the viewport so the shell prompt comes back below the conversation.
+    let _ = terminal.clear();
+    drop(guard);
+
+    if let Some(path) = session_path.filter(|path| path.exists()) {
+        let id = path.file_stem().unwrap_or_default().to_string_lossy();
+        println!("Session saved. Continue it with: girdle --resume {id}");
+    }
+    result.map_err(|err| err.to_string())
+}
+
+/// Finds the conversation to start with. Returns it, and the id of the session it
+/// resumed, if any.
+fn open_conversation(
+    resume: &Resume,
+    save: bool,
+    model: &str,
+) -> Result<(Conversation, Option<String>), String> {
+    let store = SessionStore::from_env();
+    let cwd = std::env::current_dir()
+        .map_err(|err| format!("cannot read the current directory: {err}"))?;
+
+    let path: PathBuf = match resume {
+        Resume::New => {
+            let session = if save {
+                store.map(|store| store.create(&cwd, model))
+            } else {
+                None
+            };
+            return Ok((
+                Conversation {
+                    history: Vec::new(),
+                    session,
+                },
+                None,
+            ));
+        }
+        Resume::Latest => {
+            let store = store.ok_or("cannot find a home directory for saved sessions")?;
+            let latest = store
+                .latest_in(&cwd)
+                .map_err(|err| format!("cannot read {}: {err}", store.dir().display()))?;
+            latest
+                .ok_or_else(|| format!("no saved session was started in {}", cwd.display()))?
+                .path
+        }
+        Resume::Session(id) => store
+            .and_then(|store| store.find(id))
+            .ok_or_else(|| format!("no saved session {id}; see girdle --sessions"))?,
+    };
+
+    let (session, history) =
+        Session::open(&path).map_err(|err| format!("cannot open {}: {err}", path.display()))?;
+    let id = session.id().to_owned();
+    let session = save.then_some(session);
+    Ok((Conversation { history, session }, Some(id)))
+}
+
+/// Prints the saved sessions, newest first.
+fn list_sessions() -> Result<(), String> {
+    let store =
+        SessionStore::from_env().ok_or("cannot find a home directory for saved sessions")?;
+    let sessions = store
+        .list()
+        .map_err(|err| format!("cannot read {}: {err}", store.dir().display()))?;
+    if sessions.is_empty() {
+        println!("No saved sessions in {}.", store.dir().display());
+        return Ok(());
+    }
+    for info in sessions {
+        let first = info.first_message.unwrap_or_default();
+        let first = first.lines().next().unwrap_or_default();
+        let preview: String = first.chars().take(50).collect();
+        let more = if first.chars().count() > 50 {
+            "…"
+        } else {
+            ""
+        };
+        println!(
+            "{}  {:>4} msgs  {}  {preview}{more}",
+            info.header.id,
+            info.message_count,
+            info.header.cwd.display()
+        );
+    }
+    Ok(())
 }
 
 /// The event loop: redraw, then wait for either a key press or an agent event.

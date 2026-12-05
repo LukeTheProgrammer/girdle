@@ -9,10 +9,12 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::anthropic::{
-    AssembledMessage, CacheControl, Client, ClientError, ContentBlock, Delta, Message,
-    MessageBuilder, MessagesRequest, OutputConfig, Role, StopReason, StreamEvent, ToolDefinition,
+    AssembledMessage, CacheControl, Client, ClientError, ContentBlock, ContextManagement, Delta,
+    Message, MessageBuilder, MessagesRequest, OutputConfig, Role, StopReason, StreamEvent,
+    ToolDefinition,
 };
 use crate::event::{AgentEvent, ToolCallId, UserCommand};
+use crate::session::Session;
 use crate::tool::Tool;
 
 /// How many messages each channel buffers before the sender waits.
@@ -26,10 +28,13 @@ pub struct AgentConfig {
     pub effort: String,
     pub max_tokens: u32,
     pub system_prompt: String,
+    /// Input size, in tokens, at which the API summarizes the earlier conversation.
+    pub compact_at: u32,
 }
 
 impl AgentConfig {
-    /// The defaults, overridden by `GIRDLE_MODEL` and `GIRDLE_EFFORT` when set.
+    /// The defaults, overridden by `GIRDLE_MODEL`, `GIRDLE_EFFORT` and `GIRDLE_COMPACT_AT`
+    /// when set.
     pub fn from_env() -> Self {
         let mut config = AgentConfig::default();
         if let Ok(model) = std::env::var("GIRDLE_MODEL") {
@@ -37,6 +42,12 @@ impl AgentConfig {
         }
         if let Ok(effort) = std::env::var("GIRDLE_EFFORT") {
             config.effort = effort;
+        }
+        if let Some(tokens) = std::env::var("GIRDLE_COMPACT_AT")
+            .ok()
+            .and_then(|value| value.parse().ok())
+        {
+            config.compact_at = tokens;
         }
         config
     }
@@ -49,6 +60,7 @@ impl Default for AgentConfig {
             effort: "high".to_owned(),
             max_tokens: 64_000,
             system_prompt: default_system_prompt(),
+            compact_at: 150_000,
         }
     }
 }
@@ -76,17 +88,36 @@ pub struct AgentHandle {
     pub task: JoinHandle<()>,
 }
 
+/// The conversation an agent starts with, and where to save it.
+#[derive(Debug, Default)]
+pub struct Conversation {
+    /// Messages from earlier, when resuming a session.
+    pub history: Vec<Message>,
+    /// Where new messages are saved. `None` keeps the conversation in memory only.
+    pub session: Option<Session>,
+}
+
 /// Starts the agent on its own tokio task and returns the channels to talk to it.
 ///
 /// Must be called from inside a tokio runtime.
-pub fn spawn_agent(client: Client, config: AgentConfig, tools: Vec<Box<dyn Tool>>) -> AgentHandle {
+pub fn spawn_agent(
+    client: Client,
+    config: AgentConfig,
+    tools: Vec<Box<dyn Tool>>,
+    conversation: Conversation,
+) -> AgentHandle {
     let (command_tx, command_rx) = mpsc::channel(CHANNEL_CAPACITY);
     let (event_tx, event_rx) = mpsc::channel(CHANNEL_CAPACITY);
     let agent = Agent {
         client,
         config,
+        tool_definitions: tools
+            .iter()
+            .map(|tool| tool_definition(tool.as_ref()))
+            .collect(),
         tools,
-        history: Vec::new(),
+        history: conversation.history,
+        session: conversation.session,
         commands: command_rx,
         events: event_tx,
     };
@@ -121,8 +152,12 @@ struct Agent {
     client: Client,
     config: AgentConfig,
     tools: Vec<Box<dyn Tool>>,
+    /// The tools as sent to the model, built once.
+    tool_definitions: Vec<ToolDefinition>,
     /// The whole conversation, sent with every request.
     history: Vec<Message>,
+    /// Where messages are saved as they join `history`.
+    session: Option<Session>,
     commands: mpsc::Receiver<UserCommand>,
     events: mpsc::Sender<AgentEvent>,
 }
@@ -133,7 +168,9 @@ impl Agent {
         while let Some(command) = self.commands.recv().await {
             match command {
                 UserCommand::Submit(text) => {
-                    self.history.push(Message::user_text(text));
+                    if self.record(Message::user_text(text)).await.is_err() {
+                        return;
+                    }
                     let end = match self.run_turn().await {
                         Ok(()) => AgentEvent::TurnFinished,
                         Err(TurnError::Cancelled) => AgentEvent::TurnCancelled,
@@ -155,67 +192,53 @@ impl Agent {
     async fn run_turn(&mut self) -> Result<(), TurnError> {
         loop {
             // A cancelled reply is dropped: the partial message never enters the history.
-            let request = self.request();
+            let request = build_request(&self.config, &self.history, &self.tool_definitions);
             let reply = stream_reply(&self.client, &self.events, &request);
             let message = until_cancelled(&mut self.commands, reply).await??;
-            self.history.push(Message {
+            self.record(Message {
                 role: Role::Assistant,
                 content: message.content.clone(),
-            });
+            })
+            .await?;
 
             match message.stop_reason {
                 Some(StopReason::ToolUse) => {
                     let results = self.run_tools(&message).await?;
-                    self.history.push(Message {
+                    self.record(Message {
                         role: Role::User,
                         content: results,
-                    });
+                    })
+                    .await?;
                 }
-                // The API paused a long turn; sending the conversation back resumes it.
-                Some(StopReason::PauseTurn) => {}
+                // The API paused a long turn, or paused after compacting; sending the
+                // conversation back resumes it.
+                Some(StopReason::PauseTurn | StopReason::Compaction) => {}
                 Some(StopReason::EndTurn | StopReason::StopSequence) => return Ok(()),
                 Some(StopReason::MaxTokens) => {
                     self.skip_tools(
                         &message,
                         "the reply hit max_tokens before this call finished",
-                    );
+                    )
+                    .await?;
                     return Err(TurnError::Failed(
                         "The reply was cut off at the max_tokens limit.".to_owned(),
                     ));
                 }
                 Some(StopReason::Refusal) => {
-                    self.skip_tools(&message, "the model declined to continue");
+                    self.skip_tools(&message, "the model declined to continue")
+                        .await?;
                     return Err(TurnError::Failed(
                         "The model declined to continue.".to_owned(),
                     ));
                 }
                 other => {
-                    self.skip_tools(&message, "the reply ended unexpectedly");
+                    self.skip_tools(&message, "the reply ended unexpectedly")
+                        .await?;
                     return Err(TurnError::Failed(format!(
                         "The reply ended unexpectedly (stop reason {other:?})."
                     )));
                 }
             }
-        }
-    }
-
-    fn request(&self) -> MessagesRequest {
-        MessagesRequest {
-            model: self.config.model.clone(),
-            max_tokens: self.config.max_tokens,
-            system: self.config.system_prompt.clone(),
-            messages: self.history.clone(),
-            tools: self
-                .tools
-                .iter()
-                .map(|tool| tool_definition(tool.as_ref()))
-                .collect(),
-            output_config: OutputConfig {
-                effort: self.config.effort.clone(),
-            },
-            cache_control: CacheControl::EPHEMERAL,
-            fallbacks: "default",
-            stream: true,
         }
     }
 
@@ -256,10 +279,11 @@ impl Agent {
         }
         if cancelled {
             // Answer every call so the history stays valid, then end the turn.
-            self.history.push(Message {
+            self.record(Message {
                 role: Role::User,
                 content: results,
-            });
+            })
+            .await?;
             return Err(TurnError::Cancelled);
         }
         Ok(results)
@@ -334,7 +358,11 @@ impl Agent {
 
     /// Answers each tool call in a message that will not run, so the history stays valid:
     /// the API rejects a `tool_use` block that has no matching `tool_result`.
-    fn skip_tools(&mut self, message: &AssembledMessage, reason: &str) {
+    async fn skip_tools(
+        &mut self,
+        message: &AssembledMessage,
+        reason: &str,
+    ) -> Result<(), TurnError> {
         let results: Vec<ContentBlock> = message
             .content
             .iter()
@@ -348,11 +376,34 @@ impl Agent {
             })
             .collect();
         if !results.is_empty() {
-            self.history.push(Message {
+            self.record(Message {
                 role: Role::User,
                 content: results,
-            });
+            })
+            .await?;
         }
+        Ok(())
+    }
+
+    /// Adds a message to the conversation and saves it.
+    ///
+    /// If saving fails, the user is warned once and the session stops being saved; the
+    /// conversation itself carries on.
+    async fn record(&mut self, message: Message) -> Result<(), TurnError> {
+        let failure = self.session.as_mut().and_then(|session| {
+            session.append(&message).err().map(|err| {
+                format!(
+                    "Could not save the session to {}, so it is no longer being saved: {err}",
+                    session.path().display()
+                )
+            })
+        });
+        self.history.push(message);
+        if let Some(warning) = failure {
+            self.session = None;
+            self.emit(AgentEvent::Warning(warning)).await?;
+        }
+        Ok(())
     }
 
     async fn emit(&self, event: AgentEvent) -> Result<(), TurnError> {
@@ -374,19 +425,24 @@ async fn emit(events: &mpsc::Sender<AgentEvent>, event: AgentEvent) -> Result<()
 async fn stream_reply(
     client: &Client,
     events: &mpsc::Sender<AgentEvent>,
-    request: &MessagesRequest,
+    request: &MessagesRequest<'_>,
 ) -> Result<AssembledMessage, TurnError> {
     let mut stream = client.stream(request).await?;
     let mut builder = MessageBuilder::new();
 
     while let Some(event) = stream.next().await {
         let event = event?;
-        if let StreamEvent::ContentBlockDelta {
-            delta: Delta::TextDelta { text },
-            ..
-        } = &event
-        {
-            emit(events, AgentEvent::TextDelta(text.clone())).await?;
+        match &event {
+            StreamEvent::ContentBlockDelta {
+                delta: Delta::TextDelta { text },
+                ..
+            } => emit(events, AgentEvent::TextDelta(text.clone())).await?,
+            // The summary arrives whole, before the rest of the reply.
+            StreamEvent::ContentBlockDelta {
+                delta: Delta::CompactionDelta { content: Some(_) },
+                ..
+            } => emit(events, AgentEvent::Compacted).await?,
+            _ => {}
         }
         builder.apply(&event);
     }
@@ -412,6 +468,29 @@ async fn until_cancelled<T>(
                 Some(_) => {}
             },
         }
+    }
+}
+
+/// Builds a request from the conversation. It borrows instead of copying, and takes the
+/// fields it needs one by one so the agent's command receiver stays free to borrow.
+fn build_request<'a>(
+    config: &'a AgentConfig,
+    history: &'a [Message],
+    tools: &'a [ToolDefinition],
+) -> MessagesRequest<'a> {
+    MessagesRequest {
+        model: &config.model,
+        max_tokens: config.max_tokens,
+        system: &config.system_prompt,
+        messages: history,
+        tools,
+        output_config: OutputConfig {
+            effort: &config.effort,
+        },
+        cache_control: CacheControl::EPHEMERAL,
+        fallbacks: "default",
+        context_management: ContextManagement::compact_at(config.compact_at),
+        stream: true,
     }
 }
 
@@ -591,6 +670,7 @@ mod tests {
             Client::new("test-key", url),
             config,
             vec![Box::new(Shout), Box::new(Nap)],
+            Conversation::default(),
         )
     }
 
@@ -843,5 +923,125 @@ mod tests {
         agent.commands.send(UserCommand::Cancel).await.unwrap();
         let rest = collect_turn(&mut agent, true).await;
         assert_eq!(rest.last(), Some(&AgentEvent::TurnCancelled));
+    }
+
+    fn start_with(url: String, conversation: Conversation) -> AgentHandle {
+        let config = AgentConfig {
+            system_prompt: "test".into(),
+            ..AgentConfig::default()
+        };
+        spawn_agent(
+            Client::new("test-key", url),
+            config,
+            vec![Box::new(Shout)],
+            conversation,
+        )
+    }
+
+    #[tokio::test]
+    async fn requests_ask_for_compaction() {
+        let (url, server) = fake_api(vec![text_reply("Hi")]).await;
+        let mut agent = start(url);
+        agent
+            .commands
+            .send(UserCommand::Submit("hi".into()))
+            .await
+            .unwrap();
+        collect_turn(&mut agent, true).await;
+
+        let bodies = server.await.unwrap();
+        assert_eq!(
+            bodies[0]["context_management"],
+            json!({ "edits": [{ "type": "compact_20260112", "trigger": { "type": "input_tokens", "value": 150000 } }] })
+        );
+    }
+
+    #[tokio::test]
+    async fn compaction_is_reported_and_kept_in_the_history() {
+        let compacted = sse(&[
+            json!({"type": "message_start", "message": {"usage": {}}}),
+            json!({"type": "content_block_start", "index": 0, "content_block": {"type": "compaction", "content": null}}),
+            json!({"type": "content_block_delta", "index": 0, "delta": {"type": "compaction_delta", "content": "Summary."}}),
+            json!({"type": "content_block_stop", "index": 0}),
+            json!({"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": ""}}),
+            json!({"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": "Done"}}),
+            json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}}),
+        ]);
+        let (url, server) = fake_api(vec![compacted, text_reply("Next")]).await;
+        let mut agent = start(url);
+        agent
+            .commands
+            .send(UserCommand::Submit("one".into()))
+            .await
+            .unwrap();
+        let turn = collect_turn(&mut agent, true).await;
+        assert_eq!(turn[0], AgentEvent::Compacted);
+
+        agent
+            .commands
+            .send(UserCommand::Submit("two".into()))
+            .await
+            .unwrap();
+        collect_turn(&mut agent, true).await;
+        let bodies = server.await.unwrap();
+        assert_eq!(
+            bodies[1]["messages"][1]["content"][0],
+            json!({ "type": "compaction", "content": "Summary." })
+        );
+    }
+
+    #[tokio::test]
+    async fn messages_are_saved_and_a_resumed_session_continues() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::session::SessionStore::new(dir.path());
+
+        // First run: one turn, saved as it happens.
+        let (url, server) = fake_api(vec![text_reply("Hello")]).await;
+        let session = store.create("/work", "m");
+        let path = session.path().to_owned();
+        let mut agent = start_with(
+            url,
+            Conversation {
+                history: Vec::new(),
+                session: Some(session),
+            },
+        );
+        agent
+            .commands
+            .send(UserCommand::Submit("hi".into()))
+            .await
+            .unwrap();
+        collect_turn(&mut agent, true).await;
+        server.await.unwrap();
+
+        // Second run: resume and send another message.
+        let (session, history) = Session::open(&path).unwrap();
+        assert_eq!(history.len(), 2);
+        let (url, server) = fake_api(vec![text_reply("Again")]).await;
+        let mut agent = start_with(
+            url,
+            Conversation {
+                history,
+                session: Some(session),
+            },
+        );
+        agent
+            .commands
+            .send(UserCommand::Submit("more".into()))
+            .await
+            .unwrap();
+        collect_turn(&mut agent, true).await;
+
+        let bodies = server.await.unwrap();
+        let texts: Vec<&str> = bodies[0]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["content"][0]["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(texts, vec!["hi", "Hello", "more"]);
+
+        let (_, saved) = Session::open(&path).unwrap();
+        assert_eq!(saved.len(), 4);
     }
 }

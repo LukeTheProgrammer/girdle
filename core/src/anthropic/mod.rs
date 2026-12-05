@@ -10,8 +10,8 @@ mod types;
 
 pub use stream::{AssembledMessage, Delta, MessageBuilder, StreamEvent};
 pub use types::{
-    CacheControl, ContentBlock, Message, MessagesRequest, OutputConfig, Role, StopReason,
-    ToolDefinition, Usage,
+    CacheControl, ContentBlock, ContextManagement, MIN_COMPACTION_TRIGGER, Message,
+    MessagesRequest, OutputConfig, Role, StopReason, ToolDefinition, Usage,
 };
 
 use sse::SseDecoder;
@@ -20,8 +20,8 @@ use stream::ApiErrorBody;
 
 /// The API version this client is written against.
 const API_VERSION: &str = "2026-10-21";
-/// Beta features the requests use: server-side fallbacks after a refusal.
-const BETAS: &str = "server-side-fallback-2026-07-01";
+/// Beta features the requests use: server-side fallbacks after a refusal, and compaction.
+const BETAS: &str = "server-side-fallback-2026-07-01,compact-2026-01-12";
 pub const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
 
 #[derive(Debug, thiserror::Error)]
@@ -69,7 +69,10 @@ impl Client {
     }
 
     /// Sends a streaming request. Returns once the response headers arrive.
-    pub async fn stream(&self, request: &MessagesRequest) -> Result<MessageStream, ClientError> {
+    pub async fn stream(
+        &self,
+        request: &MessagesRequest<'_>,
+    ) -> Result<MessageStream, ClientError> {
         let response = self
             .http
             .post(format!("{}/v1/messages", self.base_url))

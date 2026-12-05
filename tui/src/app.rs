@@ -4,10 +4,14 @@
 //! in, sends the returned [`Action`]s to the agent, and draws the state with `ui::draw`.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use girdle_core::transcript::TranscriptEntry;
 use girdle_core::{AgentEvent, ToolCallId};
 
 use crate::history::HistoryCell;
 use crate::input::Input;
+
+const COMPACTED: &str =
+    "Earlier messages were summarized to keep the conversation within the context window.";
 
 /// What the user asked for with a key press.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,6 +75,31 @@ impl App {
         }
     }
 
+    /// Shows a resumed conversation, so it reads as it did when it happened.
+    pub fn show_transcript(&mut self, entries: Vec<TranscriptEntry>) {
+        for entry in entries {
+            self.history.push(match entry {
+                TranscriptEntry::User(text) => HistoryCell::User(text),
+                TranscriptEntry::Assistant(text) => HistoryCell::Assistant(text),
+                TranscriptEntry::Tool {
+                    summary,
+                    output,
+                    is_error,
+                } => HistoryCell::Tool {
+                    summary,
+                    output,
+                    is_error,
+                },
+                TranscriptEntry::Compacted => HistoryCell::Notice(COMPACTED.into()),
+            });
+        }
+    }
+
+    /// Adds a note to the scrollback.
+    pub fn notice(&mut self, text: impl Into<String>) {
+        self.history.push(HistoryCell::Notice(text.into()));
+    }
+
     /// Hands over the cells finished since the last call, for printing to the scrollback.
     pub fn take_history(&mut self) -> Vec<HistoryCell> {
         std::mem::take(&mut self.history)
@@ -117,6 +146,11 @@ impl App {
                 self.finish_live();
                 self.busy = false;
             }
+            AgentEvent::Compacted => {
+                self.finish_live();
+                self.history.push(HistoryCell::Notice(COMPACTED.into()));
+            }
+            AgentEvent::Warning(message) => self.history.push(HistoryCell::Warning(message)),
             AgentEvent::TurnCancelled => {
                 self.finish_live();
                 self.history.push(HistoryCell::Notice("Cancelled.".into()));
@@ -373,6 +407,28 @@ mod tests {
                 output: "oops".into(),
                 is_error: true
             }]
+        );
+    }
+
+    #[test]
+    fn transcript_and_compaction_become_history() {
+        let mut app = App::new("m");
+        app.show_transcript(vec![
+            TranscriptEntry::User("hi".into()),
+            TranscriptEntry::Compacted,
+        ]);
+        app.on_agent_event(AgentEvent::TextDelta("partial".into()));
+        app.on_agent_event(AgentEvent::Compacted);
+        app.on_agent_event(AgentEvent::Warning("disk full".into()));
+        assert_eq!(
+            app.take_history(),
+            vec![
+                HistoryCell::User("hi".into()),
+                HistoryCell::Notice(COMPACTED.into()),
+                HistoryCell::Assistant("partial".into()),
+                HistoryCell::Notice(COMPACTED.into()),
+                HistoryCell::Warning("disk full".into()),
+            ]
         );
     }
 

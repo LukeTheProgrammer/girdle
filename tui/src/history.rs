@@ -28,6 +28,8 @@ pub enum HistoryCell {
     Error(String),
     /// A short note, such as a cancelled turn.
     Notice(String),
+    /// Something went wrong that did not stop the turn.
+    Warning(String),
 }
 
 impl HistoryCell {
@@ -47,6 +49,11 @@ impl HistoryCell {
                 is_error,
             } => tool_lines(&summary, &output, is_error),
             HistoryCell::Notice(text) => vec![Line::from(text).dim().italic()],
+            HistoryCell::Warning(text) => prefixed(
+                &text,
+                Span::from("! ").yellow().bold(),
+                Style::new().yellow(),
+            ),
             HistoryCell::Error(message) => {
                 prefixed(&message, Span::from("✗ ").red().bold(), Style::new().red())
             }
@@ -71,6 +78,7 @@ impl HistoryCell {
             },
             HistoryCell::Error(text) => HistoryCell::Error(sanitize(text)),
             HistoryCell::Notice(text) => HistoryCell::Notice(sanitize(text)),
+            HistoryCell::Warning(text) => HistoryCell::Warning(sanitize(text)),
         }
     }
 }
