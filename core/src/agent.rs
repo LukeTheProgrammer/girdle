@@ -258,6 +258,9 @@ impl Agent {
                     }
                     self.client = Some(*provider);
                 }
+                UserCommand::SetModel { model } => {
+                    self.config.model = model;
+                }
                 UserCommand::ClearProvider => {
                     self.client = None;
                 }
@@ -1258,6 +1261,35 @@ mod tests {
             .unwrap();
         let turn = collect_turn(&mut agent, true).await;
         assert!(matches!(&turn[0], AgentEvent::Error(_)));
+    }
+
+    #[tokio::test]
+    async fn set_model_changes_the_model_of_later_requests() {
+        let (url, server) = fake_api(vec![text_reply("One"), text_reply("Two")]).await;
+        let mut agent = start(url);
+        agent
+            .commands
+            .send(UserCommand::Submit("hi".into()))
+            .await
+            .unwrap();
+        collect_turn(&mut agent, true).await;
+        agent
+            .commands
+            .send(UserCommand::SetModel {
+                model: "claude-other".into(),
+            })
+            .await
+            .unwrap();
+        agent
+            .commands
+            .send(UserCommand::Submit("again".into()))
+            .await
+            .unwrap();
+        collect_turn(&mut agent, true).await;
+
+        let bodies = server.await.unwrap();
+        assert_eq!(bodies[0]["model"], "claude-opus-5-5");
+        assert_eq!(bodies[1]["model"], "claude-other");
     }
 
     #[tokio::test]

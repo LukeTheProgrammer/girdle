@@ -44,6 +44,12 @@ clears the input, then quits. Before every write, edit and bash call it asks `Al
 press `y` to allow, `n` or Esc to deny. Read runs without asking inside the working
 directory, and asks for files outside it.
 
+Type `/model` to see the current model, `/model <model>` to switch models for the rest of the
+session (for example `/model baidu/ernie-5.5-flash-preview:free`), or `/model <model>
+<provider>` to switch provider too (for example `/model claude-opus-5-5 anthropic`); the
+provider's key must be stored (see [API keys](#api-keys)) or set in the environment. To
+change the default for new sessions, set `GIRDLE_MODEL`.
+
 `girdle --inline` uses only the bottom 12 rows of the terminal instead: they show the
 streaming reply, the tool sidebar and the input box, and finished messages are printed above
 into the terminal's normal scrollback, where they stay after Girdle exits.

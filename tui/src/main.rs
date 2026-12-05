@@ -242,6 +242,9 @@ async fn run(
                         Action::Approve(id) => vec![UserCommand::Approve(id)],
                         Action::Deny(id) => vec![UserCommand::Deny(id)],
                         Action::Cancel => vec![UserCommand::Cancel],
+                        Action::SetModel { model, provider } => {
+                            auth.switch_model(model, provider, &mut app)
+                        }
                         auth_action => auth.handle(auth_action, &mut app).await,
                     };
                     if send_all(&agent, commands).await.is_err() {

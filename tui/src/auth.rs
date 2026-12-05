@@ -308,6 +308,64 @@ impl AuthController {
         }
     }
 
+    /// Handles `/model <model> [provider]`. Without a provider, only the model changes.
+    /// With one, Girdle switches to that provider, using its key from the environment or
+    /// the credential store.
+    pub fn switch_model(
+        &mut self,
+        model: String,
+        provider: Option<String>,
+        app: &mut App,
+    ) -> Vec<UserCommand> {
+        let Some(name) = provider else {
+            app.notice(format!("Now using model {model}."));
+            app.model = model.clone();
+            return vec![UserCommand::SetModel { model }];
+        };
+        let kind = match normalize_provider(&name) {
+            Ok(kind) => kind,
+            Err(err) => {
+                app.notice(err.to_string());
+                return Vec::new();
+            }
+        };
+        // Resolve as if GIRDLE_PROVIDER named this provider, so the usual key lookup and
+        // base URL settings apply.
+        let resolved = Provider::resolve_with(Some(&self.store), |var| {
+            if var == "GIRDLE_PROVIDER" {
+                Some(kind.clone())
+            } else {
+                std::env::var(var).ok()
+            }
+        });
+        let resolved = match resolved {
+            Ok(resolved) => resolved,
+            Err(err) => {
+                app.notice(format!(
+                    "Cannot switch to {kind}: {err}. Add a key with /auth {kind}."
+                ));
+                return Vec::new();
+            }
+        };
+        let max_tokens = std::env::var("GIRDLE_MAX_TOKENS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or_else(|| resolved.provider.default_max_tokens());
+        let label = resolved.provider.label().to_owned();
+        app.notice(format!(
+            "Now using {label} with model {model}, key from {}.",
+            resolved.source
+        ));
+        app.model = model.clone();
+        app.authenticated = true;
+        self.active = Some((label, resolved.source));
+        vec![UserCommand::SetProvider {
+            provider: Box::new(resolved.provider),
+            model: Some(model),
+            max_tokens: Some(max_tokens),
+        }]
+    }
+
     /// Handles the end of a browser login.
     pub fn finish_login(&mut self, result: LoginResult, app: &mut App) -> Vec<UserCommand> {
         self.login = None;

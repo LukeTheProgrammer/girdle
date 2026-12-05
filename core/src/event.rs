@@ -77,6 +77,8 @@ pub enum UserCommand {
         model: Option<String>,
         max_tokens: Option<u32>,
     },
+    /// Changes the model without replacing the provider.
+    SetModel { model: String },
     /// Clears the active model provider (used by `/logout`).
     ClearProvider,
     /// Stop the agent task.

@@ -38,6 +38,11 @@ pub enum Action {
     Logout {
         provider: Option<String>,
     },
+    /// Change the model (and optionally the provider).
+    SetModel {
+        model: String,
+        provider: Option<String>,
+    },
     Quit,
 }
 
@@ -493,6 +498,21 @@ impl App {
                     Some(None)
                 }
             },
+            "/model" => match (parts.next(), parts.next(), parts.next()) {
+                (Some(model), provider, None) => Some(Some(Action::SetModel {
+                    model: model.to_owned(),
+                    provider: provider.map(str::to_owned),
+                })),
+                (None, _, _) => {
+                    self.notice(format!("Current model: {}", self.model));
+                    self.notice("Usage: /model <model> [provider]");
+                    Some(None)
+                }
+                (Some(_), _, Some(_)) => {
+                    self.notice("Usage: /model <model> [provider]");
+                    Some(None)
+                }
+            },
             _ => None,
         }
     }
@@ -742,6 +762,54 @@ mod tests {
         type_text(&mut app, "hi");
         app.on_key(press(KeyCode::Enter));
         assert_eq!(app.scroll, None, "sending a message jumps to the end");
+    }
+
+    #[test]
+    fn slash_model_shows_current_model_and_changes_it() {
+        let mut app = App::new("old-model");
+        type_text(&mut app, "/model");
+        assert_eq!(app.on_key(press(KeyCode::Enter)), None);
+        // Check the notices show current model and usage
+        let notices = app.take_history();
+        assert_eq!(notices.len(), 2);
+        assert!(matches!(notices[0], HistoryCell::Notice(ref s) if s.contains("old-model")));
+        assert!(matches!(notices[1], HistoryCell::Notice(ref s) if s.contains("Usage")));
+
+        // Change the model
+        type_text(&mut app, "/model new-model");
+        assert_eq!(
+            app.on_key(press(KeyCode::Enter)),
+            Some(Action::SetModel {
+                model: "new-model".into(),
+                provider: None
+            })
+        );
+        assert!(!app.busy);
+        assert!(app.take_history().is_empty());
+    }
+
+    #[test]
+    fn slash_model_rejects_extra_arguments() {
+        let mut app = App::new("m");
+        type_text(&mut app, "/model a b c");
+        assert_eq!(app.on_key(press(KeyCode::Enter)), None);
+        assert!(matches!(
+            app.take_history().as_slice(),
+            [HistoryCell::Notice(s)] if s.contains("Usage")
+        ));
+    }
+
+    #[test]
+    fn slash_model_with_provider() {
+        let mut app = App::new("m");
+        type_text(&mut app, "/model gpt-4o openai");
+        assert_eq!(
+            app.on_key(press(KeyCode::Enter)),
+            Some(Action::SetModel {
+                model: "gpt-4o".into(),
+                provider: Some("openai".into())
+            })
+        );
     }
 
     #[test]
