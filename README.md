@@ -38,6 +38,11 @@ Girdle needs an API key for a model provider; see [API keys](#api-keys) and
 girdle
 ```
 
+A new session opens with the Girdle banner and a line with the version, environment and
+model; resumed sessions and terminals too narrow for it skip it. The art is
+`tui/assets/banner.txt`, built into the binary, so changing it needs a rebuild
+(`./install.sh`).
+
 Girdle takes over the whole terminal while it runs. The conversation scrolls in the main
 pane, with a sidebar listing tool calls and the input box at the bottom. Page Up and Page Down
 (or the arrow keys, or the mouse wheel in most terminals) scroll back through the

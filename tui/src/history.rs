@@ -7,6 +7,7 @@
 use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span};
 
+use crate::banner;
 use crate::text::sanitize;
 
 /// How many lines of a tool's output are shown in the scrollback.
@@ -30,6 +31,8 @@ pub enum HistoryCell {
     Notice(String),
     /// Something went wrong that did not stop the turn.
     Warning(String),
+    /// The start-up art, with a line about the version, environment and model under it.
+    Banner { info: String },
 }
 
 impl HistoryCell {
@@ -49,6 +52,16 @@ impl HistoryCell {
                 is_error,
             } => tool_lines(&summary, &output, is_error),
             HistoryCell::Notice(text) => vec![Line::from(text).dim().italic()],
+            HistoryCell::Banner { info } => {
+                let mut lines: Vec<Line<'static>> = banner::ART
+                    .trim_end_matches('\n')
+                    .lines()
+                    .map(|line| Line::from(line.to_owned()).cyan().bold())
+                    .collect();
+                lines.push(Line::default());
+                lines.push(Line::from(info).dim());
+                lines
+            }
             HistoryCell::Warning(text) => prefixed(
                 &text,
                 Span::from("! ").yellow().bold(),
@@ -79,6 +92,9 @@ impl HistoryCell {
             HistoryCell::Error(text) => HistoryCell::Error(sanitize(text)),
             HistoryCell::Notice(text) => HistoryCell::Notice(sanitize(text)),
             HistoryCell::Warning(text) => HistoryCell::Warning(sanitize(text)),
+            HistoryCell::Banner { info } => HistoryCell::Banner {
+                info: sanitize(info),
+            },
         }
     }
 }
@@ -160,6 +176,13 @@ mod tests {
             is_error: false,
         };
         assert_eq!(plain(&cell), "● $ cargo build\n  │     Finished\n");
+    }
+
+    #[test]
+    fn banner_shows_the_art_and_the_info_line() {
+        insta::assert_snapshot!(plain(&HistoryCell::Banner {
+            info: "v0.1.0 · work · some-model".into()
+        }));
     }
 
     #[test]

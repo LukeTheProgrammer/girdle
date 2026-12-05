@@ -37,7 +37,7 @@ const MAX_PICKER_HEIGHT: u16 = 20;
 const SUGGESTIONS_WIDTH: u16 = 72;
 
 /// Width of the tool sidebar, border included.
-const SIDEBAR_WIDTH: u16 = 34;
+pub const SIDEBAR_WIDTH: u16 = 34;
 /// The most rows of typed text the input box shows; longer input scrolls.
 const MAX_INPUT_ROWS: usize = 5;
 /// Columns the input box uses besides the text: borders, padding and the `› ` prompt.
@@ -482,6 +482,17 @@ mod tests {
         app.live = "Streaming now".into();
         app.activity = vec![tool("1", "read Cargo.toml", ToolState::Done)];
         insta::assert_snapshot!(render_fullscreen(&app));
+    }
+
+    #[test]
+    fn fullscreen_starts_with_the_banner() {
+        let mut app = App::new("claude-opus-5-5");
+        app.environment = Some("work".into());
+        app.banner("v0.1.0 · work · claude-opus-5-5".into());
+        app.keep_history();
+        let mut terminal = Terminal::new(TestBackend::new(90, 22)).unwrap();
+        terminal.draw(|frame| draw_fullscreen(frame, &app)).unwrap();
+        insta::assert_snapshot!(terminal.backend().to_string());
     }
 
     #[test]

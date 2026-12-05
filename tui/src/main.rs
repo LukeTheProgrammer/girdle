@@ -10,6 +10,7 @@
 
 mod app;
 mod auth;
+mod banner;
 mod cli;
 mod complete;
 mod envs;
@@ -139,6 +140,17 @@ async fn run_app(options: RunOptions, mut settings: Settings) -> Result<(), Stri
     let tools = tools::tools_for(access, bash);
     let mut app = App::new(config.model.clone());
     app.environment = Some(settings.environment_name().to_owned());
+    // The art greets new sessions only, and only where it fits without wrapping.
+    let columns = crossterm::terminal::size().map_or(0, |(columns, _)| columns);
+    // In fullscreen the conversation sits beside the tool sidebar.
+    let room = if inline {
+        columns
+    } else {
+        columns.saturating_sub(ui::SIDEBAR_WIDTH + 1)
+    };
+    if resumed.is_none() && banner::fits(room) {
+        app.banner(banner::info(settings.environment_name(), &config.model));
+    }
     if let Some(id) = &resumed {
         app.show_transcript(transcript(&conversation.history, &tools));
         app.notice(format!("Resumed session {id}."));

@@ -223,6 +223,11 @@ impl App {
         }
     }
 
+    /// Adds the start-up art.
+    pub fn banner(&mut self, info: String) {
+        self.history.push(HistoryCell::Banner { info });
+    }
+
     /// Adds a note to the scrollback.
     pub fn notice(&mut self, text: impl Into<String>) {
         self.history.push(HistoryCell::Notice(text.into()));
