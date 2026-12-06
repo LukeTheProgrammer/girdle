@@ -26,7 +26,10 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste, Event};
+use crossterm::event::{
+    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyboardEnhancementFlags,
+    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+};
 use crossterm::execute;
 use girdle_core::credentials::normalize_provider;
 use girdle_core::session::{Session, SessionStore};
@@ -187,6 +190,7 @@ async fn run_app(options: RunOptions, mut settings: Settings) -> Result<(), Stri
 
     let (guard, mut terminal) =
         TerminalGuard::new(inline).map_err(|err| format!("cannot set up the terminal: {err}"))?;
+    app.shift_enter = guard.enhanced_keys;
     let result = run(
         &mut terminal,
         app,
@@ -370,15 +374,21 @@ async fn send_all(agent: &AgentHandle, commands: Vec<UserCommand>) -> Result<(),
 /// Puts the terminal back the way it was when dropped, and on a panic.
 ///
 /// Ratatui's init already installs a panic hook that leaves raw mode. This adds bracketed
-/// paste mode, which must be turned off too, and covers early returns through `Drop`.
-struct TerminalGuard;
+/// paste mode and keyboard enhancement, which must be turned off too, and covers early
+/// returns through `Drop`.
+struct TerminalGuard {
+    /// True when the terminal reports modifiers on keys like Enter, so Shift+Enter arrives.
+    enhanced_keys: bool,
+}
 
 impl TerminalGuard {
     /// Sets up the terminal: the whole screen (the alternate screen, which is put back on
     /// exit), or with `inline`, a viewport at the bottom of the normal screen.
     fn new(inline: bool) -> std::io::Result<(TerminalGuard, DefaultTerminal)> {
         // Made first, so a failure below still restores whatever was already changed.
-        let guard = TerminalGuard;
+        let mut guard = TerminalGuard {
+            enhanced_keys: false,
+        };
         let terminal = if inline {
             ratatui::try_init_with_options(TerminalOptions {
                 viewport: Viewport::Inline(VIEWPORT_HEIGHT),
@@ -389,8 +399,20 @@ impl TerminalGuard {
 
         // Paste arrives as one event instead of keystrokes, so a newline in it doesn't send.
         execute!(stdout(), EnableBracketedPaste)?;
+        // Without this most terminals send Shift+Enter as a plain Enter, which would send.
+        if crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false) {
+            execute!(
+                stdout(),
+                PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+            )?;
+            guard.enhanced_keys = true;
+        }
+        let enhanced_keys = guard.enhanced_keys;
         let previous_hook = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
+            if enhanced_keys {
+                let _ = execute!(stdout(), PopKeyboardEnhancementFlags);
+            }
             let _ = execute!(stdout(), DisableBracketedPaste);
             previous_hook(info);
         }));
@@ -400,6 +422,9 @@ impl TerminalGuard {
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
+        if self.enhanced_keys {
+            let _ = execute!(stdout(), PopKeyboardEnhancementFlags);
+        }
         let _ = execute!(stdout(), DisableBracketedPaste);
         ratatui::restore();
     }

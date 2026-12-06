@@ -48,9 +48,10 @@ model; resumed sessions and terminals too narrow for it skip it. The art is
 Girdle takes over the whole terminal while it runs. The conversation scrolls in the main
 pane, with a sidebar listing tool calls and the input box at the bottom. Page Up and Page Down
 (or the arrow keys, or the mouse wheel in most terminals) scroll back through the
-conversation; sending a message jumps back to the end. Enter sends; Alt+Enter (or
-Shift+Enter, where the terminal reports it) starts a new line, and pasted text keeps its line
-breaks. Esc or Ctrl-C stops the current turn, including a running command; Ctrl-C when idle
+conversation; sending a message jumps back to the end. Enter sends; Shift+Enter starts a new line
+in terminals that support the kitty keyboard protocol (Kitty, WezTerm, Ghostty, iTerm2 and
+others), and Alt+Enter does everywhere; the hint under the input names the one that works.
+Pasted text keeps its line breaks. Esc or Ctrl-C stops the current turn, including a running command; Ctrl-C when idle
 clears the input, then quits. Before every write, edit and bash call it asks `Allow this?`:
 press `y` to allow, `n` or Esc to deny. Read runs without asking. The file tools only work
 inside the folders the [environment](#environments) may use, and bash commands are fenced

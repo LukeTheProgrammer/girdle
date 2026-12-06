@@ -102,6 +102,8 @@ pub struct App {
     pub environment: Option<String>,
     /// False when no API key is configured yet.
     pub authenticated: bool,
+    /// True when the terminal reports Shift+Enter, so the hints can name it.
+    pub shift_enter: bool,
     pub input: Input,
     /// The part of the reply that is still streaming and not yet in the scrollback.
     pub live: String,
@@ -177,6 +179,7 @@ impl App {
             model: model.into(),
             environment: None,
             authenticated: true,
+            shift_enter: false,
             input: Input::default(),
             live: String::new(),
             activity: Vec::new(),
@@ -192,6 +195,15 @@ impl App {
             log: Vec::new(),
             scroll: None,
             max_scroll: Cell::new(0),
+        }
+    }
+
+    /// The key the hints name for starting a new line.
+    pub fn newline_key(&self) -> &'static str {
+        if self.shift_enter {
+            "Shift+Enter"
+        } else {
+            "Alt+Enter"
         }
     }
 
@@ -695,7 +707,7 @@ impl App {
                 }
             },
             "/help" => {
-                self.notice(complete::help_text());
+                self.notice(complete::help_text(self.shift_enter));
                 Some(None)
             }
             "/model" => match (parts.next(), parts.next(), parts.next()) {

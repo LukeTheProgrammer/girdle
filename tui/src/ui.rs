@@ -160,7 +160,10 @@ fn draw_conversation(frame: &mut Frame, app: &App, area: Rect) {
     // Until the conversation starts, the banner sits in the middle of the pane.
     let only_banner = app.live.is_empty()
         && !app.busy
-        && app.log.iter().any(|cell| matches!(cell, HistoryCell::Banner { .. }))
+        && app
+            .log
+            .iter()
+            .any(|cell| matches!(cell, HistoryCell::Banner { .. }))
         && app.log.iter().all(|cell| {
             matches!(
                 cell,
@@ -343,7 +346,7 @@ fn draw_input(frame: &mut Frame, app: &App, layout: &InputLayout, area: Rect) {
     } else if app.busy {
         " working · Esc cancels ".cyan()
     } else {
-        " Enter sends · Alt+Enter new line ".dim()
+        format!(" Enter sends · {} new line ", app.newline_key()).dim()
     };
     let block = Block::bordered()
         .border_type(BorderType::Rounded)

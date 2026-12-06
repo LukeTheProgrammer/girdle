@@ -139,7 +139,8 @@ fn argument_suggestions(command: &str, rest: &str) -> Vec<Suggestion> {
 }
 
 /// The text `/help` prints.
-pub fn help_text() -> String {
+/// `shift_enter` says whether the terminal reports Shift+Enter, the key to name for a new line.
+pub fn help_text(shift_enter: bool) -> String {
     let width = COMMANDS
         .iter()
         .map(|cmd| cmd.name.len() + 1 + cmd.args.len())
@@ -151,11 +152,15 @@ pub fn help_text() -> String {
         lines.push(format!("  {:<width$}  {}", usage.trim_end(), cmd.about));
     }
     lines.push(String::new());
-    lines.push(
-        "Keys: Enter sends · Alt+Enter new line · Tab completes a command · Esc or Ctrl-C \
+    let newline = if shift_enter {
+        "Shift+Enter"
+    } else {
+        "Alt+Enter"
+    };
+    lines.push(format!(
+        "Keys: Enter sends · {newline} new line · Tab completes a command · Esc or Ctrl-C \
          stops a turn · PgUp/PgDn scroll · Ctrl-C when idle clears the input, then quits"
-            .to_owned(),
-    );
+    ));
     lines.join("\n")
 }
 
@@ -248,7 +253,7 @@ mod tests {
 
     #[test]
     fn help_lists_every_command() {
-        let help = help_text();
+        let help = help_text(false);
         for cmd in COMMANDS {
             assert!(help.contains(cmd.name), "{} missing", cmd.name);
         }
