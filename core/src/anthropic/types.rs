@@ -28,6 +28,14 @@ impl ContentBlock {
         matches!(self, ContentBlock::Other(value)
             if value["type"] == "compaction" && value["content"].is_string())
     }
+
+    /// The call's `id`, `name` and `input` when the block is a `tool_use`.
+    pub fn as_tool_use(&self) -> Option<(&String, &String, &Value)> {
+        match self {
+            ContentBlock::ToolUse { id, name, input } => Some((id, name, input)),
+            _ => None,
+        }
+    }
 }
 
 impl Message {

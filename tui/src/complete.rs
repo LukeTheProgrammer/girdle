@@ -32,6 +32,11 @@ pub const COMMANDS: &[SlashCommand] = &[
         about: "choose a model; with a name, switch to it for this session",
     },
     SlashCommand {
+        name: "/mode",
+        args: "plan | react",
+        about: "plan chains a reply's tool steps; react returns to the model after each",
+    },
+    SlashCommand {
         name: "/login",
         args: "",
         about: "log in to OpenRouter in your browser",
@@ -119,6 +124,10 @@ fn argument_suggestions(command: &str, rest: &str) -> Vec<Suggestion> {
             for provider in KEY_PROVIDERS {
                 choices.push((provider, format!("paste a key for {provider}")));
             }
+        }
+        "/mode" => {
+            choices.push(("plan", "chain a reply's tool steps with @n".to_owned()));
+            choices.push(("react", "return to the model after each step".to_owned()));
         }
         "/logout" => {
             for provider in KEY_PROVIDERS {
@@ -221,7 +230,8 @@ mod tests {
 
     #[test]
     fn completes_command_names() {
-        assert_eq!(texts("/mod"), vec!["/model "]);
+        assert_eq!(texts("/mod"), vec!["/model ", "/mode "]);
+        assert_eq!(texts("/mode p"), vec!["/mode plan"]);
         assert_eq!(texts("/lo"), vec!["/login", "/logout "]);
         assert_eq!(texts("/").len(), COMMANDS.len());
         assert!(texts("/x").is_empty());

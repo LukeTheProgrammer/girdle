@@ -101,6 +101,17 @@ impl Default for AgentConfig {
     }
 }
 
+/// The plan-mode addition to the system prompt: it asks the model to chain its steps and
+/// tells it how, matching what `run_tools` does with `@n` placeholders.
+fn plan_mode_directive() -> &'static str {
+    "\n\nPlan mode is on. For a task with two or more dependent steps, first write the whole \
+     plan as a numbered list, then make one tool call per step, in order, without asking \
+     between steps. In a later step's input, write @n where step n's output belongs (n starts \
+     at 1); the harness substitutes the earlier output for you. If a step fails, the rest of \
+     the chain is stopped and the failure is returned to you, so only chain steps that stay \
+     safe when aborted."
+}
+
 fn default_system_prompt() -> String {
     let cwd = std::env::current_dir()
         .map(|dir| dir.display().to_string())
@@ -122,6 +133,46 @@ pub struct AgentHandle {
     pub events: mpsc::Receiver<AgentEvent>,
     /// The agent task. It ends after [`UserCommand::Shutdown`] or when `commands` is dropped.
     pub task: JoinHandle<()>,
+}
+
+/// How a turn runs its tool steps:
+/// - `react`: the default. After each step the agent stops and returns to the model, which
+///   decides the next step from what it saw.
+/// - `plan`: the model lays the whole plan out in one reply with as many `tool_use` calls
+///   as it wants, and the harness chains them: `@n` in step n+1's input is replaced by step
+///   n's output before it runs.
+///
+/// The front end shows and changes the mode; the agent stores it.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// Steps always return to the model between calls.
+    #[default]
+    React,
+    /// Steps reference earlier outputs with `@n` and are run back-to-back.
+    Plan,
+}
+
+impl Mode {
+    pub fn name(self) -> &'static str {
+        match self {
+            Mode::React => "react",
+            Mode::Plan => "plan",
+        }
+    }
+}
+
+impl std::str::FromStr for Mode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "react" => Ok(Mode::React),
+            "plan" => Ok(Mode::Plan),
+            other => Err(format!(
+                "unknown mode {other:?} (use /mode plan or /mode react)"
+            )),
+        }
+    }
 }
 
 /// The conversation an agent starts with, and where to save it.
@@ -165,6 +216,10 @@ pub fn spawn_agent(
         client,
         known_secrets,
         config,
+        mode: match std::env::var("GIRDLE_PLAN_MODE") {
+            Ok(value) if value.eq_ignore_ascii_case("on") => Mode::Plan,
+            _ => Mode::React,
+        },
         tool_definitions: tools
             .iter()
             .map(|tool| tool_definition(tool.as_ref()))
@@ -212,6 +267,9 @@ struct Agent {
     client: Option<Provider>,
     known_secrets: Vec<SecretString>,
     config: AgentConfig,
+    /// How this session runs tool steps. Default `React`; `Plan` chains steps' outputs.
+    /// Switched at runtime with `UserCommand::SetMode` (the `/mode` command).
+    mode: Mode,
     tools: Vec<Box<dyn Tool>>,
     /// The tools as sent to the model, built once.
     tool_definitions: Vec<ToolDefinition>,
@@ -276,6 +334,12 @@ impl Agent {
                 UserCommand::SetModel { model } => {
                     self.config.model = model;
                 }
+                UserCommand::SetMode { mode } => {
+                    self.mode = mode;
+                    if self.emit(AgentEvent::ModeChanged(mode)).await.is_err() {
+                        return;
+                    }
+                }
                 UserCommand::ClearProvider => {
                     self.client = None;
                 }
@@ -292,8 +356,12 @@ impl Agent {
             let client = self.client.as_ref().ok_or_else(|| {
                 TurnError::Failed("No API key configured. Run /login or /auth first.".to_owned())
             })?;
+            // In plan mode the model sees the chaining contract; in react mode the system
+            // prompt is sent exactly as configured.
+            let system = self.system_prompt();
             // A cancelled reply is dropped: the partial message never enters the history.
-            let request = build_request(&self.config, &self.history, &self.tool_definitions);
+            let request =
+                build_request(&self.config, &system, &self.history, &self.tool_definitions);
             let reply = stream_reply(client, &self.events, &request);
             let message = until_cancelled(&mut self.commands, reply).await??;
             self.record(Message {
@@ -343,11 +411,29 @@ impl Agent {
         }
     }
 
-    /// Runs every tool call in the message, in order, and returns their results.
+    /// The system prompt this turn sends: the configured one, plus the chaining contract
+    /// when plan mode is on.
+    fn system_prompt(&self) -> String {
+        if self.mode == Mode::Plan {
+            format!(
+                "{}{}",
+                self.config.system_prompt.trim_end(),
+                plan_mode_directive()
+            )
+        } else {
+            self.config.system_prompt.clone()
+        }
+    }
+
+    /// Runs every tool call in the message, in order, and returns their results. In plan
+    /// mode the calls run as a chain; see `run_chained_plan`.
     async fn run_tools(
         &mut self,
         message: &AssembledMessage,
     ) -> Result<Vec<ContentBlock>, TurnError> {
+        if self.mode == Mode::Plan {
+            return self.run_chained_plan(message).await;
+        }
         let mut results = Vec::new();
         let mut cancelled = false;
         for block in &message.content {
@@ -380,6 +466,94 @@ impl Agent {
                 is_error,
             });
         }
+        if cancelled {
+            // Answer every call so the history stays valid, then end the turn.
+            self.record(Message {
+                role: Role::User,
+                content: results,
+            })
+            .await?;
+            return Err(TurnError::Cancelled);
+        }
+        Ok(results)
+    }
+
+    /// Runs the tool calls of one reply as a plan: the model wrote the whole chain in this
+    /// single message, so the steps run back-to-back without a model call in between.
+    ///
+    /// A step's input may reference earlier steps' outputs with `@n` (`@1` is step 1's
+    /// output). Before a step runs, every such reference in its
+    /// input is replaced by the output it names, so data flows down the chain without
+    /// leaving the agent. The first failing step halts the plan: later requests become
+    /// error results naming the failed step, and the model gets the plan plus where it
+    /// broke back, on the normal loop.
+    async fn run_chained_plan(
+        &mut self,
+        message: &AssembledMessage,
+    ) -> Result<Vec<ContentBlock>, TurnError> {
+        let mut results: Vec<ContentBlock> = Vec::new();
+        // Outputs of the steps so far, by plan order; `@n` substitutes outputs[n-1]. Every
+        // step before the current one succeeded, since the first failure halts the plan.
+        let mut outputs: Vec<String> = Vec::new();
+        let mut step_count = 0usize;
+        let mut cancelled = false;
+        let mut failed_at: Option<usize> = None;
+
+        for block in &message.content {
+            let Some((id, name, input)) = block.as_tool_use() else {
+                continue;
+            };
+            step_count += 1;
+            let number = step_count;
+
+            if cancelled {
+                results.push(error_result(id, "Not run: the user cancelled the turn."));
+                continue;
+            }
+            if let Some(at) = failed_at {
+                results.push(error_result(
+                    id,
+                    format!(
+                        "Not run: plan step {at} failed, so the rest of the plan was not run."
+                    ),
+                ));
+                continue;
+            }
+
+            // Substitute references to earlier outputs before the step runs, so the tool
+            // and the approval prompt act on (and show) the real input.
+            let input = substitute_refs(input, &outputs);
+            match self.run_tool(message, id, name, &input).await {
+                Ok((output, is_error)) => {
+                    // Redact before the output is reused by a later step, so a secret
+                    // cannot travel down the chain; the `[redacted]` marker shows the hole.
+                    let output = redact_secrets(&output, &self.known_secrets);
+                    if is_error {
+                        failed_at = Some(number);
+                    } else {
+                        // Keep a copy for the later steps' `@n` before handing it on.
+                        outputs.push(output.clone());
+                    }
+                    self.emit(AgentEvent::ToolEnd {
+                        id: id.clone(),
+                        output: output.clone(),
+                        is_error,
+                    })
+                    .await?;
+                    results.push(ContentBlock::ToolResult {
+                        tool_use_id: id.clone(),
+                        content: output,
+                        is_error,
+                    });
+                }
+                Err(TurnError::Cancelled) => {
+                    cancelled = true;
+                    results.push(error_result(id, "Cancelled by the user."));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
         if cancelled {
             // Answer every call so the history stays valid, then end the turn.
             self.record(Message {
@@ -514,6 +688,82 @@ impl Agent {
     }
 }
 
+/// An error `tool_result` for a call that did not run, so the history keeps a matching
+/// answer for every `tool_use` block.
+fn error_result(id: &str, text: impl Into<String>) -> ContentBlock {
+    ContentBlock::ToolResult {
+        tool_use_id: id.to_owned(),
+        content: text.into(),
+        is_error: true,
+    }
+}
+
+/// Replaces every `@n` in a step's input with the output of step n.
+///
+/// `@1` is step 1's output, `@12` step 12's. A reference to a step with no output yet,
+/// such as the step's own or a later one, is left untouched so the model can see the
+/// broken reference and fix it.
+fn substitute_refs(input: &Value, outputs: &[String]) -> Value {
+    match input {
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(key, value)| (key.clone(), substitute_refs(value, outputs)))
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| substitute_refs(item, outputs))
+                .collect(),
+        ),
+        Value::String(text) => substitute_refs_in_text(text, outputs).into(),
+        other => other.clone(),
+    }
+}
+
+/// Substitutes the `@n` references in one string.
+fn substitute_refs_in_text(text: &str, outputs: &[String]) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('@') {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + 1..];
+        let digits = after.len() - after.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        let step = after[..digits].parse::<usize>().ok();
+        match step {
+            Some(n) if n >= 1 && n <= outputs.len() => out.push_str(&outputs[n - 1]),
+            _ => out.push_str(&rest[at..at + 1 + digits]),
+        }
+        rest = &after[digits..];
+    }
+    out.push_str(rest);
+    out
+}
+
+#[cfg(test)]
+mod plan_tests {
+    use super::*;
+
+    #[test]
+    fn substitutes_step_outputs() {
+        let outputs = vec!["one".to_owned(), "two".to_owned()];
+        assert_eq!(
+            substitute_refs_in_text("a @1 b @2 c", &outputs),
+            "a one b two c"
+        );
+        assert_eq!(
+            substitute_refs_in_text("@3 @0 @ x@", &outputs),
+            "@3 @0 @ x@"
+        );
+        assert_eq!(substitute_refs_in_text("@12", &outputs), "@12");
+        let input = json!({ "cmd": ["cat @1"], "n": 1 });
+        assert_eq!(
+            substitute_refs(&input, &outputs),
+            json!({ "cmd": ["cat one"], "n": 1 })
+        );
+    }
+}
+
 async fn emit(events: &mpsc::Sender<AgentEvent>, event: AgentEvent) -> Result<(), TurnError> {
     events
         .send(event)
@@ -618,15 +868,18 @@ async fn until_cancelled<T>(
 
 /// Builds a request from the conversation. It borrows instead of copying, and takes the
 /// fields it needs one by one so the agent's command receiver stays free to borrow.
+/// `system` is passed in so the caller can swap the system prompt per turn (plan mode
+/// adds its chaining contract) without copying the rest of the request.
 fn build_request<'a>(
     config: &'a AgentConfig,
+    system: &'a str,
     history: &'a [Message],
     tools: &'a [ToolDefinition],
 ) -> MessagesRequest<'a> {
     MessagesRequest {
         model: &config.model,
         max_tokens: config.max_tokens,
-        system: &config.system_prompt,
+        system,
         messages: history,
         tools,
         output_config: OutputConfig {

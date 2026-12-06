@@ -2,6 +2,7 @@
 
 use serde_json::Value;
 
+use crate::agent::Mode;
 use crate::provider::Provider;
 use crate::usage::UsageReport;
 
@@ -53,6 +54,9 @@ pub enum AgentEvent {
     /// The API summarized the earlier conversation to keep it within the context window.
     Compacted,
 
+    /// The tool-step mode was switched, confirming the change for the next turn.
+    ModeChanged(Mode),
+
     /// What a request taught about the platform's rate limits, for the front end to record
     /// and show.
     Usage(UsageReport),
@@ -84,6 +88,8 @@ pub enum UserCommand {
     },
     /// Changes the model without replacing the provider.
     SetModel { model: String },
+    /// Switches how tool steps run (back to the model between calls, or chained with `@n`).
+    SetMode { mode: Mode },
     /// Clears the active model provider (used by `/logout`).
     ClearProvider,
     /// Stop the agent task.

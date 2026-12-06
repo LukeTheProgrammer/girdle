@@ -338,6 +338,7 @@ async fn run(
                         Action::Approve(id) => vec![UserCommand::Approve(id)],
                         Action::Deny(id) => vec![UserCommand::Deny(id)],
                         Action::Cancel => vec![UserCommand::Cancel],
+                        Action::SetMode(mode) => vec![UserCommand::SetMode { mode }],
                         Action::SetModel { model, provider } => {
                             auth.switch_model(model, provider, &mut app, false)
                         }

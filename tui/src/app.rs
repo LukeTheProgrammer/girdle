@@ -8,7 +8,7 @@ use std::cell::Cell;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use girdle_core::transcript::TranscriptEntry;
 use girdle_core::usage::{self, Usage, UsageReport};
-use girdle_core::{AgentEvent, SecretString, ToolCallId};
+use girdle_core::{AgentEvent, Mode, SecretString, ToolCallId};
 
 use crate::complete::{self, Suggestion};
 use crate::history::HistoryCell;
@@ -50,6 +50,8 @@ pub enum Action {
     },
     /// Open the model picker.
     OpenModelPicker,
+    /// Switch how tool steps run (`/mode plan` or `/mode react`).
+    SetMode(Mode),
     /// A model chosen in the picker: switch to it and save it as the default.
     PickModel {
         provider: String,
@@ -314,6 +316,12 @@ impl App {
             AgentEvent::Compacted => {
                 self.finish_live();
                 self.history.push(HistoryCell::Notice(COMPACTED.into()));
+            }
+            AgentEvent::ModeChanged(mode) => {
+                self.notice(match mode {
+                    Mode::Plan => "Plan mode on: tool steps in one reply run as a chain.",
+                    Mode::React => "React mode on: each tool step returns to the model.",
+                });
             }
             AgentEvent::Warning(message) => self.history.push(HistoryCell::Warning(message)),
             AgentEvent::TurnCancelled => {
@@ -718,6 +726,13 @@ impl App {
                 (None, _, _) => Some(Some(Action::OpenModelPicker)),
                 (Some(_), _, Some(_)) => {
                     self.notice("Usage: /model <model> [provider]");
+                    Some(None)
+                }
+            },
+            "/mode" => match (parts.next().map(str::parse::<Mode>), parts.next()) {
+                (Some(Ok(mode)), None) => Some(Some(Action::SetMode(mode))),
+                _ => {
+                    self.notice("Usage: /mode plan | /mode react");
                     Some(None)
                 }
             },

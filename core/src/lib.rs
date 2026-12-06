@@ -24,7 +24,7 @@ pub mod tools;
 pub mod transcript;
 pub mod usage;
 
-pub use agent::{AgentConfig, AgentHandle, Conversation, spawn_agent};
+pub use agent::{AgentConfig, AgentHandle, Conversation, Mode, spawn_agent};
 pub use credentials::{CredentialStore, SavedTo, SecretSource, StoreError};
 pub use event::{AgentEvent, ToolCallId, UserCommand};
 pub use provider::{Provider, ProviderError, ResolvedProvider};
