@@ -1,21 +1,20 @@
 ---
 source: tui/src/ui.rs
-assertion_line: 457
 expression: screen
 ---
-"reply line 4                                  │ Tools                           "
-"reply line 5                                  │                                 "
-"reply line 6                                  │                                 "
+"                                              │ Tools                           "
 "                                              │                                 "
-"reply line 1                                  │                                 "
-"reply line 2                                  │                                 "
-"reply line 3                                  │                                 "
-"reply line 4                                  │                                 "
-"reply line 5                                  │                                 "
-"reply line 6                                  │                                 "
+" reply line 1                                 │                                 "
+" reply line 2                                 │                                 "
+" reply line 3                                 │                                 "
+" reply line 4                                 │                                 "
+" reply line 5                                 │                                 "
+" reply line 6                                 │                                 "
 "                                              │                                 "
-"reply line 1                                  │                                 "
-"reply line 2           ↓ 5 more lines · PgDn  │                                 "
+"                                              │                                 "
+" reply line 1                                 │                                 "
+" reply line 2                                 │                                 "
+" reply line 3          ↓ 5 more lines · PgDn  │                                 "
 "╭ girdle · claude-opus-5-5 ────────────────────────────────────────────────────╮"
 "│ ›                                                                            │"
 "╰──────────────────────────────────────────── Enter sends · Alt+Enter new line ╯"

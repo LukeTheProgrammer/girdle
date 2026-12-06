@@ -15,14 +15,16 @@
 //! ```
 
 use ratatui::Frame;
+use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Padding, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Borders, Padding, Paragraph, Widget, Wrap};
+use unicode_width::UnicodeWidthStr;
 
 use crate::app::{App, AuthPrompt, ToolState};
 use crate::complete;
-use crate::history::HistoryCell;
+use crate::history::{self, HistoryCell};
 use crate::input::InputLayout;
 use crate::text::sanitize;
 
@@ -128,6 +130,9 @@ pub fn draw_fullscreen(frame: &mut Frame, app: &App) {
             .spacing(1)
             .areas(main);
 
+    // A blank column on the left, matching the gap before the sidebar.
+    let [_, conversation] =
+        Layout::horizontal([Constraint::Length(1), Constraint::Min(1)]).areas(conversation);
     draw_conversation(frame, app, conversation);
     if app.auth_prompt.is_some() {
         draw_auth(frame, app, panel);
@@ -146,15 +151,15 @@ pub fn draw_fullscreen(frame: &mut Frame, app: &App) {
 fn draw_conversation(frame: &mut Frame, app: &App, area: Rect) {
     let mut lines: Vec<Line> = app.log.iter().flat_map(HistoryCell::to_lines).collect();
     if !app.live.is_empty() {
-        lines.extend(
-            sanitize(&app.live)
-                .lines()
-                .map(|line| Line::from(line.to_owned())),
-        );
-    } else if app.busy {
-        lines.push(Line::from("Working…".dim().italic()));
-    } else if lines.is_empty() {
-        lines.push(Line::from(idle_hint(app).dim()));
+        lines.extend(history::assistant_lines(&sanitize(&app.live)));
+    }
+    let mut lines = fill_backgrounds(lines, area.width);
+    if app.live.is_empty() {
+        if app.busy {
+            lines.push(Line::from("Working…".dim().italic()));
+        } else if lines.is_empty() {
+            lines.push(Line::from(idle_hint(app).dim()));
+        }
     }
 
     // Until the conversation starts, the banner sits in the middle of the pane.
@@ -197,6 +202,52 @@ fn draw_conversation(frame: &mut Frame, app: &App, area: Rect) {
         let row = Rect::new(area.x, area.bottom() - 1, area.width, 1);
         frame.render_widget(note, row);
     }
+}
+
+/// Wraps every line that has a background to `width` and pads each row with spaces, so the
+/// background reaches the right edge instead of stopping where the text ends. Lines without
+/// one are left for the paragraph to wrap. Text inside a background keeps one column clear
+/// on each side, so wrapped rows stay inside the bubble.
+pub fn fill_backgrounds(lines: Vec<Line<'static>>, width: u16) -> Vec<Line<'static>> {
+    if width < 3 {
+        return lines;
+    }
+    let mut out = Vec::with_capacity(lines.len());
+    for line in lines {
+        let Some(background) = line.style.bg else {
+            out.push(line);
+            continue;
+        };
+        let paragraph = Paragraph::new(line).wrap(Wrap { trim: false });
+        let inner = width - 2;
+        let height = u16::try_from(paragraph.line_count(inner).max(1)).unwrap_or(u16::MAX);
+        let area = Rect::new(0, 0, width, height);
+        let mut buf = Buffer::empty(area);
+        buf.set_style(area, Style::new().bg(background));
+        paragraph.render(Rect::new(1, 0, inner, height), &mut buf);
+        // The user's bubbles get a coloured bar down the left edge.
+        if background == history::USER_BUBBLE {
+            for y in 0..height {
+                buf[(0, y)].set_symbol("▌").set_fg(history::USER_ACCENT);
+            }
+        }
+        for y in 0..height {
+            let mut spans: Vec<Span<'static>> = Vec::new();
+            let mut x = 0;
+            while x < width {
+                let cell = &buf[(x, y)];
+                let symbol = cell.symbol();
+                let style = cell.style();
+                match spans.last_mut() {
+                    Some(last) if last.style == style => last.content.to_mut().push_str(symbol),
+                    _ => spans.push(Span::styled(symbol.to_owned(), style)),
+                }
+                x += u16::try_from(symbol.width().max(1)).unwrap_or(1);
+            }
+            out.push(Line::from(spans));
+        }
+    }
+    out
 }
 
 /// What to show when there is nothing else.

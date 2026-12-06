@@ -476,7 +476,8 @@ fn flush_history(
 fn print_history(terminal: &mut DefaultTerminal, app: &mut App) -> std::io::Result<()> {
     let width = terminal.size()?.width;
     for cell in app.take_history() {
-        let paragraph = Paragraph::new(cell.to_lines()).wrap(Wrap { trim: false });
+        let paragraph =
+            Paragraph::new(ui::fill_backgrounds(cell.to_lines(), width)).wrap(Wrap { trim: false });
         let height = u16::try_from(paragraph.line_count(width)).unwrap_or(u16::MAX);
         terminal.insert_before(height, |buf| paragraph.render(buf.area, buf))?;
     }

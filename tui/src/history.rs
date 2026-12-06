@@ -4,11 +4,16 @@
 //! message, a finished reply, a tool result) becomes a [`HistoryCell`] and is written above
 //! the viewport, where the terminal keeps it like normal command output.
 
-use ratatui::style::{Style, Stylize};
+use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
 
 use crate::banner;
 use crate::text::sanitize;
+
+/// The faint background behind the user's messages.
+pub const USER_BUBBLE: Color = Color::Indexed(238);
+/// The bar down the left edge of the user's messages.
+pub const USER_ACCENT: Color = Color::Cyan;
 
 /// How many lines of a tool's output are shown in the scrollback.
 const TOOL_OUTPUT_LINES: usize = 5;
@@ -39,13 +44,15 @@ impl HistoryCell {
     /// The cell as styled lines, ending with a blank line to separate it from the next one.
     pub fn to_lines(&self) -> Vec<Line<'static>> {
         let mut lines = match self.sanitized() {
-            HistoryCell::User(text) => {
-                prefixed(&text, Span::from("› ").cyan().bold(), Style::new().bold())
+            HistoryCell::User(text) => bubble(
+                prefixed(&text, Span::from("› ").cyan().bold(), Style::new().bold()),
+                USER_BUBBLE,
+            ),
+            HistoryCell::Assistant(text) => {
+                let mut lines = assistant_lines(&text);
+                lines.push(Line::default());
+                lines
             }
-            HistoryCell::Assistant(text) => text
-                .lines()
-                .map(|line| Line::from(line.to_owned()))
-                .collect(),
             HistoryCell::Tool {
                 summary,
                 output,
@@ -59,7 +66,12 @@ impl HistoryCell {
                 let mut lines: Vec<Line<'static>> = banner::ART
                     .trim_end_matches('\n')
                     .lines()
-                    .map(|line| Line::from(format!("{line:width$}")).cyan().bold().centered())
+                    .map(|line| {
+                        Line::from(format!("{line:width$}"))
+                            .cyan()
+                            .bold()
+                            .centered()
+                    })
                     .collect();
                 lines.push(Line::default());
                 lines.push(Line::from(info).dim().centered());
@@ -100,6 +112,24 @@ impl HistoryCell {
             },
         }
     }
+}
+
+/// The assistant's text, with no background. Also used for the reply while it streams.
+pub fn assistant_lines(text: &str) -> Vec<Line<'static>> {
+    text.lines()
+        .map(|line| Line::from(line.to_owned()))
+        .collect()
+}
+
+/// Sets `lines` on a background, with a blank row above and below, so a message reads as
+/// one block. `ui::fill_backgrounds` stretches the background to the full width.
+fn bubble(lines: Vec<Line<'static>>, background: Color) -> Vec<Line<'static>> {
+    let style = Style::new().bg(background);
+    let pad = || Line::default().style(style);
+    let mut out = vec![pad()];
+    out.extend(lines.into_iter().map(|line| line.style(style)));
+    out.push(pad());
+    out
 }
 
 /// Puts `prefix` before the first line and indents the rest to match.

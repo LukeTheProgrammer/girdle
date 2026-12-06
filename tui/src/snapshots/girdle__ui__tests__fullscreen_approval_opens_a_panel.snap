@@ -1,13 +1,12 @@
 ---
 source: tui/src/ui.rs
-assertion_line: 470
 expression: render_fullscreen(&app)
 ---
-"› run the tests                               │ Tools                           "
-"                                              │ ? $ cargo test                  "
-"Working…                                      │                                 "
+" ▌                                            │ Tools                           "
+" ▌› run the tests                             │ ? $ cargo test                  "
+" ▌                                            │                                 "
 "                                              │                                 "
-"                                              │                                 "
+" Working…                                     │                                 "
 "                                              │                                 "
 "                                              │                                 "
 "                                              │                                 "

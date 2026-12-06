@@ -1,11 +1,10 @@
 ---
 source: tui/src/ui.rs
-assertion_line: 520
 expression: render_fullscreen(&app)
 ---
-"› hello                                       │ Tools                           "
-"                                              │                                 "
-"                                              │                                 "
+" ▌                                            │ Tools                           "
+" ▌› hello                                     │                                 "
+" ▌                                            │                                 "
 "                                              │                                 "
 "                                              │                                 "
 "                                              │                                 "
