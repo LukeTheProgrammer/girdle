@@ -1,14 +1,13 @@
-//! Draws the screen. [`draw`] fills the inline viewport: the live reply, the tool sidebar
-//! and the input box. [`draw_fullscreen`] fills the whole terminal and adds the scrolling
+//! Draws the screen. [`draw`] fills the inline viewport: the live reply and the input
+//! box. [`draw_fullscreen`] fills the whole terminal and adds the scrolling
 //! conversation, with approvals and login prompts in a panel above the input box.
 //!
 //! Inline:
 //!
 //! ```text
-//! ┌ live reply / approval ───────────┐│ Tools
-//! │ streaming text...                ││ ✓ read src/main.rs
-//! │                                  ││ ? $ cargo test
-//! └──────────────────────────────────┘│
+//! ┌ live reply / approval ───────────────────┐
+//! │ streaming text...                        │
+//! └──────────────────────────────────────────┘
 //! ╭ girdle · model ──────────────────────────╮
 //! │ › your message                           │
 //! ╰──────────────────────────────────────────╯
@@ -19,10 +18,10 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Padding, Paragraph, Widget, Wrap};
+use ratatui::widgets::{Block, BorderType, Padding, Paragraph, Widget, Wrap};
 use unicode_width::UnicodeWidthStr;
 
-use crate::app::{App, AuthPrompt, ToolState};
+use crate::app::{App, AuthPrompt};
 use crate::complete;
 use crate::history::{self, HistoryCell};
 use crate::input::InputLayout;
@@ -38,8 +37,6 @@ const MAX_PICKER_HEIGHT: u16 = 20;
 /// The widest the command suggestions get.
 const SUGGESTIONS_WIDTH: u16 = 72;
 
-/// Width of the tool sidebar, border included.
-pub const SIDEBAR_WIDTH: u16 = 34;
 /// The most rows of typed text the input box shows; longer input scrolls.
 const MAX_INPUT_ROWS: usize = 5;
 /// Columns the input box uses besides the text: borders, padding and the `› ` prompt.
@@ -53,12 +50,8 @@ pub fn draw(frame: &mut Frame, app: &App) {
     let input_rows = layout.rows.len().clamp(1, MAX_INPUT_ROWS);
     let input_height = input_rows as u16 + 2;
 
-    let [main, input] =
+    let [live, input] =
         Layout::vertical([Constraint::Min(1), Constraint::Length(input_height)]).areas(area);
-    let [live, sidebar] =
-        Layout::horizontal([Constraint::Min(20), Constraint::Length(SIDEBAR_WIDTH)])
-            .spacing(1)
-            .areas(main);
 
     if app.auth_prompt.is_some() {
         draw_auth(frame, app, live);
@@ -69,7 +62,6 @@ pub fn draw(frame: &mut Frame, app: &App) {
     } else {
         draw_live(frame, app, live);
     }
-    draw_sidebar(frame, app, sidebar);
     draw_input(frame, app, &layout, input);
     draw_suggestions(frame, app, input);
 }
@@ -90,9 +82,9 @@ fn draw_suggestions(frame: &mut Frame, app: &App, input: Rect) {
 /// Draws the fullscreen layout:
 ///
 /// ```text
-/// conversation (scrolls)              │ Tools
-/// › your message                      │ ✓ read src/main.rs
-/// The reply so far...                 │
+/// conversation (scrolls)
+/// › your message
+/// The reply so far...
 /// ╭ Allow this? (only when asked) ─────────────╮
 /// ╰────────────────────────────────────────────╯
 /// ╭ girdle · model ────────────────────────────╮
@@ -125,14 +117,13 @@ pub fn draw_fullscreen(frame: &mut Frame, app: &App) {
         Constraint::Length(input_height),
     ])
     .areas(area);
-    let [conversation, sidebar] =
-        Layout::horizontal([Constraint::Min(20), Constraint::Length(SIDEBAR_WIDTH)])
-            .spacing(1)
-            .areas(main);
-
-    // A blank column on the left, matching the gap before the sidebar.
-    let [_, conversation] =
-        Layout::horizontal([Constraint::Length(1), Constraint::Min(1)]).areas(conversation);
+    // A blank column on each side keeps the text off the terminal's edges.
+    let [_, conversation, _] = Layout::horizontal([
+        Constraint::Length(1),
+        Constraint::Min(1),
+        Constraint::Length(1),
+    ])
+    .areas(main);
     draw_conversation(frame, app, conversation);
     if app.auth_prompt.is_some() {
         draw_auth(frame, app, panel);
@@ -141,7 +132,6 @@ pub fn draw_fullscreen(frame: &mut Frame, app: &App) {
     } else if app.approval.is_some() {
         draw_approval(frame, app, panel);
     }
-    draw_sidebar(frame, app, sidebar);
     draw_input(frame, app, &layout, input);
     draw_suggestions(frame, app, input);
 }
@@ -149,7 +139,7 @@ pub fn draw_fullscreen(frame: &mut Frame, app: &App) {
 /// Every finished message, then the reply as it streams. Follows the end unless the user
 /// has scrolled up.
 fn draw_conversation(frame: &mut Frame, app: &App, area: Rect) {
-    let mut lines: Vec<Line> = app.log.iter().flat_map(HistoryCell::to_lines).collect();
+    let mut lines = history::log_lines(&app.log, app.tools_collapsed, app.busy);
     if !app.live.is_empty() {
         lines.extend(history::assistant_lines(&sanitize(&app.live)));
     }
@@ -351,39 +341,6 @@ fn draw_auth(frame: &mut Frame, app: &App, area: Rect) {
     );
 }
 
-/// The most recent tool calls, newest at the bottom.
-fn draw_sidebar(frame: &mut Frame, app: &App, area: Rect) {
-    let block = Block::new()
-        .borders(Borders::LEFT)
-        .border_style(Style::new().dark_gray())
-        .title(" Tools ".bold());
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-
-    let lines: Vec<Line> = app
-        .activity
-        .iter()
-        .rev()
-        .take(inner.height as usize)
-        .rev()
-        .map(|tool| {
-            let icon = match tool.state {
-                ToolState::Running => "◌".yellow(),
-                ToolState::AwaitingApproval => "?".yellow().bold(),
-                ToolState::Done => "✓".green(),
-                ToolState::Failed => "✗".red(),
-            };
-            Line::from(vec![
-                " ".into(),
-                icon,
-                " ".into(),
-                Span::from(sanitize(&tool.summary)),
-            ])
-        })
-        .collect();
-    frame.render_widget(Paragraph::new(lines), inner);
-}
-
 fn draw_input(frame: &mut Frame, app: &App, layout: &InputLayout, area: Rect) {
     let status = if app.picker.is_some() && app.auth_prompt.is_none() {
         " choosing a model · Esc cancels ".cyan()
@@ -397,7 +354,16 @@ fn draw_input(frame: &mut Frame, app: &App, layout: &InputLayout, area: Rect) {
     } else if app.busy {
         " working · Esc cancels ".cyan()
     } else {
-        format!(" Enter sends · {} new line ", app.newline_key()).dim()
+        let tools = if app.tools_collapsed {
+            "shows"
+        } else {
+            "hides"
+        };
+        format!(
+            " Enter sends · {} new line · Ctrl-O {tools} tools ",
+            app.newline_key()
+        )
+        .dim()
     };
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
@@ -448,7 +414,7 @@ fn draw_input(frame: &mut Frame, app: &App, layout: &InputLayout, area: Rect) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::{Approval, ToolActivity};
+    use crate::app::{Approval, ToolActivity, ToolState};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 

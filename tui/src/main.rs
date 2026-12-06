@@ -1,11 +1,11 @@
 //! Girdle's terminal front end.
 //!
 //! By default it takes the whole terminal (the alternate screen): the conversation scrolls in
-//! a pane at the top, with the tool sidebar beside it and the input box below.
+//! a pane at the top, with the input box below.
 //!
 //! With `--inline` it uses an inline viewport instead: a small fixed-height area at the
-//! bottom of the terminal shows what is still changing (the streaming reply, the tool
-//! sidebar, the input box), and every finished message is printed above it into the
+//! bottom of the terminal shows what is still changing (the streaming reply and the
+//! input box), and every finished message is printed above it into the
 //! terminal's normal scrollback.
 
 mod app;
@@ -156,11 +156,11 @@ async fn run_app(options: RunOptions, mut settings: Settings) -> Result<(), Stri
     app.environment = Some(settings.environment_name().to_owned());
     // The art greets new sessions only, and only where it fits without wrapping.
     let columns = crossterm::terminal::size().map_or(0, |(columns, _)| columns);
-    // In fullscreen the conversation sits beside the tool sidebar.
+    // In fullscreen the conversation has a blank column on each side.
     let room = if inline {
         columns
     } else {
-        columns.saturating_sub(ui::SIDEBAR_WIDTH + 1)
+        columns.saturating_sub(2)
     };
     if resumed.is_none() && banner::fits(room) {
         app.banner(banner::info(settings.environment_name(), &config.model));
@@ -476,9 +476,12 @@ fn flush_history(
 /// Writes finished cells above the viewport, into the terminal's scrollback.
 fn print_history(terminal: &mut DefaultTerminal, app: &mut App) -> std::io::Result<()> {
     let width = terminal.size()?.width;
+    // Inline output is printed as it finishes and cannot be taken back, so a turn cannot
+    // fold up when it ends: collapsed, each tool call shows as its own one-line entry.
     for cell in app.take_history() {
+        let lines = history::log_lines(std::slice::from_ref(&cell), app.tools_collapsed, true);
         let paragraph =
-            Paragraph::new(ui::fill_backgrounds(cell.to_lines(), width)).wrap(Wrap { trim: false });
+            Paragraph::new(ui::fill_backgrounds(lines, width)).wrap(Wrap { trim: false });
         let height = u16::try_from(paragraph.line_count(width)).unwrap_or(u16::MAX);
         terminal.insert_before(height, |buf| paragraph.render(buf.area, buf))?;
     }

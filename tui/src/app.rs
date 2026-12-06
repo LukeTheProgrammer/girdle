@@ -82,7 +82,7 @@ pub enum ToolState {
     Failed,
 }
 
-/// One tool call, as listed in the sidebar.
+/// One tool call of the current session, tracked for its summary and approval state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolActivity {
     pub id: ToolCallId,
@@ -131,6 +131,9 @@ pub struct App {
     pub log: Vec<HistoryCell>,
     /// In fullscreen mode, the first conversation row shown, or `None` to follow the end.
     pub scroll: Option<usize>,
+    /// Runs of tool calls show as one line each, not with their output. On by default;
+    /// Ctrl-O toggles it.
+    pub tools_collapsed: bool,
     /// The largest useful `scroll`, as of the last draw.
     pub max_scroll: Cell<usize>,
 }
@@ -196,6 +199,7 @@ impl App {
             history: Vec::new(),
             log: Vec::new(),
             scroll: None,
+            tools_collapsed: true,
             max_scroll: Cell::new(0),
         }
     }
@@ -398,6 +402,11 @@ impl App {
                 return Some(Action::Quit);
             }
             KeyCode::Char('d') if ctrl && self.input.is_empty() => return Some(Action::Quit),
+            // Ctrl-O collapses or expands every tool call's output.
+            KeyCode::Char('o') if ctrl => {
+                self.tools_collapsed = !self.tools_collapsed;
+                return None;
+            }
             _ => {}
         }
 

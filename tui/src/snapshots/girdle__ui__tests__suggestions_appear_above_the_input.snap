@@ -1,17 +1,16 @@
 ---
 source: tui/src/ui.rs
-assertion_line: 512
 expression: render(&app)
 ---
-"Type a message and press Enter. Ctrl-C quits. │ Tools                           "
-"                                              │                                 "
-"                                              │                                 "
-"                                              │                                 "
-"                                              │                                 "
+"Type a message and press Enter. Ctrl-C quits.                                   "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
 "╭──────────────────────────────────────────────────────────────────────╮        "
 "│› /login              log in to OpenRouter in your browser            │        "
 "│  /logout [provider]  delete a stored key, or all of them             │        "
 "╰ Tab or Enter completes · ↑↓ choose · Esc hides ──────────────────────╯        "
 "╭ girdle · claude-opus-5-5 ────────────────────────────────────────────────────╮"
 "│ › /lo                                                                        │"
-"╰──────────────────────────────────────────── Enter sends · Alt+Enter new line ╯"
+"╰─────────────────────── Enter sends · Alt+Enter new line · Ctrl-O shows tools ╯"

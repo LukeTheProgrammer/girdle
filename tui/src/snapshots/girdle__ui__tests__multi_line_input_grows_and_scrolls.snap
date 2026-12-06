@@ -2,15 +2,15 @@
 source: tui/src/ui.rs
 expression: render(&app)
 ---
-"Type a message and press Enter. Ctrl-C quits. │ Tools                           "
-"                                              │                                 "
-"                                              │                                 "
-"                                              │                                 "
-"                                              │                                 "
+"Type a message and press Enter. Ctrl-C quits.                                   "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
 "╭ girdle · claude-opus-5-5 ────────────────────────────────────────────────────╮"
 "│   line 4                                                                     │"
 "│   line 5                                                                     │"
 "│   line 6                                                                     │"
 "│   line 7                                                                     │"
 "│   line 8                                                                     │"
-"╰──────────────────────────────────────────── Enter sends · Alt+Enter new line ╯"
+"╰─────────────────────── Enter sends · Alt+Enter new line · Ctrl-O shows tools ╯"

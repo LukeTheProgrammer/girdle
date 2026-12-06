@@ -2,14 +2,14 @@
 source: tui/src/ui.rs
 expression: render_fullscreen(&app)
 ---
-" ▌                                            │ Tools                           "
-" ▌› run the tests                             │ ? $ cargo test                  "
-" ▌                                            │                                 "
-"                                              │                                 "
-" Working…                                     │                                 "
-"                                              │                                 "
-"                                              │                                 "
-"                                              │                                 "
+" ▌                                                                              "
+" ▌› run the tests                                                               "
+" ▌                                                                              "
+"                                                                                "
+" Working…                                                                       "
+"                                                                                "
+"                                                                                "
+"                                                                                "
 "╭ Allow this? ─────────────────────────────────────────────────────────────────╮"
 "│ $ cargo test                                                                 │"
 "│                                                                              │"

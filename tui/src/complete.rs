@@ -168,7 +168,7 @@ pub fn help_text(shift_enter: bool) -> String {
     };
     lines.push(format!(
         "Keys: Enter sends · {newline} new line · Tab completes a command · Esc or Ctrl-C \
-         stops a turn · PgUp/PgDn scroll · Ctrl-C when idle clears the input, then quits"
+         stops a turn · PgUp/PgDn scroll · Ctrl-O shows or hides tool calls · Ctrl-C when idle clears the input, then quits"
     ));
     lines.join("\n")
 }

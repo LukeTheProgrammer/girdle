@@ -1,17 +1,16 @@
 ---
 source: tui/src/ui.rs
-assertion_line: 317
 expression: render(&app)
 ---
-"╭ Log in to OpenRouter ─────────────────────╮ │ Tools                           "
-"│ Finish the login in your browser. If it   │ │                                 "
-"│ did not open, visit:                      │ │                                 "
-"│ https://openrouter.ai/auth?callback_url=x │ │                                 "
-"│                                           │ │                                 "
-"│ Waiting for the browser… Esc cancels.     │ │                                 "
-"│                                           │ │                                 "
-"│                                           │ │                                 "
-"╰───────────────────────────────────────────╯ │                                 "
+"╭ Log in to OpenRouter ────────────────────────────────────────────────────────╮"
+"│ Finish the login in your browser. If it did not open, visit:                 │"
+"│ https://openrouter.ai/auth?callback_url=x                                    │"
+"│                                                                              │"
+"│ Waiting for the browser… Esc cancels.                                        │"
+"│                                                                              │"
+"│                                                                              │"
+"│                                                                              │"
+"╰──────────────────────────────────────────────────────────────────────────────╯"
 "╭ girdle · claude-opus-5-5 ────────────────────────────────────────────────────╮"
 "│ ›                                                                            │"
 "╰───────────────────────────────────────────── waiting for login · Esc cancels ╯"
