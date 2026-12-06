@@ -513,9 +513,7 @@ impl Agent {
             if let Some(at) = failed_at {
                 results.push(error_result(
                     id,
-                    format!(
-                        "Not run: plan step {at} failed, so the rest of the plan was not run."
-                    ),
+                    format!("Not run: plan step {at} failed, so the rest of the plan was not run."),
                 ));
                 continue;
             }
