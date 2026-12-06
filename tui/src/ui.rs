@@ -157,6 +157,26 @@ fn draw_conversation(frame: &mut Frame, app: &App, area: Rect) {
         lines.push(Line::from(idle_hint(app).dim()));
     }
 
+    // Until the conversation starts, the banner sits in the middle of the pane.
+    let only_banner = app.live.is_empty()
+        && !app.busy
+        && app.log.iter().any(|cell| matches!(cell, HistoryCell::Banner { .. }))
+        && app.log.iter().all(|cell| {
+            matches!(
+                cell,
+                HistoryCell::Banner { .. } | HistoryCell::Notice(_) | HistoryCell::Warning(_)
+            )
+        });
+    if only_banner {
+        // The blank line that ends every cell is not part of what is seen.
+        let shown = lines.len() - lines.iter().rev().take_while(|l| l.width() == 0).count();
+        let height = Paragraph::new(lines[..shown].to_vec())
+            .wrap(Wrap { trim: false })
+            .line_count(area.width);
+        let pad = (area.height as usize).saturating_sub(height) / 2;
+        lines.splice(0..0, std::iter::repeat_n(Line::default(), pad));
+    }
+
     let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
     let max_scroll = paragraph
         .line_count(area.width)

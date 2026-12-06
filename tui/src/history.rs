@@ -53,13 +53,16 @@ impl HistoryCell {
             } => tool_lines(&summary, &output, is_error),
             HistoryCell::Notice(text) => vec![Line::from(text).dim().italic()],
             HistoryCell::Banner { info } => {
+                // Every art line is padded to the same width before centring, so the art
+                // moves as one block instead of each line shifting by its own amount.
+                let width = banner::width();
                 let mut lines: Vec<Line<'static>> = banner::ART
                     .trim_end_matches('\n')
                     .lines()
-                    .map(|line| Line::from(line.to_owned()).cyan().bold())
+                    .map(|line| Line::from(format!("{line:width$}")).cyan().bold().centered())
                     .collect();
                 lines.push(Line::default());
-                lines.push(Line::from(info).dim());
+                lines.push(Line::from(info).dim().centered());
                 lines
             }
             HistoryCell::Warning(text) => prefixed(
