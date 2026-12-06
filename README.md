@@ -2,6 +2,8 @@
 
 A coding-agent harness with a terminal UI, written in Rust.
 
+![Girdle's start-up banner](https://github.com/user-attachments/assets/75c6b622-ebfd-4e04-a1d5-8acb93d90eb5)
+
 ## Layout
 
 - `core/` (`girdle-core`): the model clients (`anthropic` for the Messages API, `openai` for
