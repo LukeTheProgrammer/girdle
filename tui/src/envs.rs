@@ -323,7 +323,7 @@ pub fn bash_tool(
 
     if !sandbox::is_supported() {
         notes.push(
-            "Bash commands are not fenced: this system has no Landlock. They start in the \
+            "Bash commands are not fenced: this system has no Landlock or Seatbelt. They start in the \
              environment's folder and still need your approval."
                 .to_owned(),
         );

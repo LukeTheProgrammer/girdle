@@ -7,11 +7,9 @@ use std::process::Command;
 fn fenced(allowed: &Path, script: &str) -> std::process::Output {
     let mut args = vec!["__sandbox".to_owned(), "--rw".to_owned()];
     args.push(allowed.display().to_string());
-    for dir in [
-        "/usr", "/bin", "/lib", "/lib64", "/etc", "/proc", "/run", "/nix",
-    ] {
+    for dir in girdle_core::sandbox::default_read_only(None) {
         args.push("--ro".to_owned());
-        args.push(dir.to_owned());
+        args.push(dir.display().to_string());
     }
     args.extend(["--rw", "/dev", "--", "bash", "-c", script].map(str::to_owned));
     Command::new(env!("CARGO_BIN_EXE_girdle"))
@@ -43,7 +41,12 @@ fn the_fence_blocks_files_outside_the_allowed_folder() {
 
     let read = fenced(allowed.path(), &format!("cat {}", secret.display()));
     assert!(!read.status.success());
-    assert!(String::from_utf8_lossy(&read.stderr).contains("Permission denied"));
+    // Linux says "Permission denied", macOS "Operation not permitted".
+    let stderr = String::from_utf8_lossy(&read.stderr);
+    assert!(
+        stderr.contains("Permission denied") || stderr.contains("Operation not permitted"),
+        "{stderr}"
+    );
 
     let write = fenced(
         allowed.path(),

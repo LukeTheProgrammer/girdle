@@ -1,14 +1,16 @@
-//! The fence around bash commands: on Linux, Landlock limits a command, and everything it
-//! starts, to the folders its environment may use.
+//! The fence around bash commands: it limits a command, and everything it starts, to the
+//! folders its environment may use. On Linux it uses Landlock; on macOS, the Seatbelt
+//! sandbox that `sandbox-exec` also uses.
 //!
-//! Landlock is a kernel feature any process can use on itself without privileges. It can
-//! only be turned on from inside the process to be fenced, so the bash tool does not run
+//! Landlock can only be turned on from inside the process to be fenced, so the bash tool
+//! does not run
 //! `bash` directly: it runs Girdle's own binary as `girdle __sandbox --rw <dir>… --ro
 //! <dir>… -- bash -c <command>`, which fences itself with [`exec_fenced`] and then becomes
-//! bash. Girdle itself, and every other program, are unaffected, and a fenced process cannot
+//! bash. On macOS the same launcher becomes `sandbox-exec -p <profile> -- bash -c …`
+//! instead, with a profile built from the same folder lists. Girdle itself, and every other program, are unaffected, and a fenced process cannot
 //! lift its fence.
 //!
-//! Where Landlock is missing (other systems, old or configured-off kernels),
+//! Where neither is available (other systems, old or configured-off Linux kernels),
 //! [`is_supported`] says so and commands run unfenced.
 
 use std::path::{Path, PathBuf};
@@ -26,6 +28,22 @@ pub fn default_read_only(home: Option<&Path>) -> Vec<PathBuf> {
     .iter()
     .map(PathBuf::from)
     .collect();
+    if cfg!(target_os = "macos") {
+        paths.extend(
+            [
+                "/System",
+                "/Library",
+                "/Applications/Xcode.app",
+                "/private/etc",
+                "/private/var/db/timezone",
+                "/private/var/select",
+                "/opt/homebrew",
+                "/usr/local",
+            ]
+            .iter()
+            .map(PathBuf::from),
+        );
+    }
     if let Some(home) = home {
         for rel in [
             ".gitconfig",
@@ -48,6 +66,11 @@ pub fn default_read_write(home: Option<&Path>) -> Vec<PathBuf> {
         .iter()
         .map(PathBuf::from)
         .collect();
+    if cfg!(target_os = "macos") {
+        // The per-user temporary folder ($TMPDIR, under /var/folders), which most tools
+        // use there instead of /tmp.
+        paths.push(std::env::temp_dir());
+    }
     if let Some(home) = home {
         for rel in [
             ".cargo",
@@ -120,20 +143,20 @@ pub fn exec_fenced(args: &[String]) -> String {
             other => return format!("unknown option {other}"),
         }
     }
-    if let Err(err) = imp::restrict(&read_write, &read_only) {
-        return format!("cannot fence the command: {err}");
-    }
+    let mut command = match imp::command(&read_write, &read_only, program) {
+        Ok(command) => command,
+        Err(err) => return format!("cannot fence the command: {err}"),
+    };
+    command.args(program_args);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        let err = std::process::Command::new(program)
-            .args(program_args)
-            .exec();
+        let err = command.exec();
         format!("cannot run {program}: {err}")
     }
     #[cfg(not(unix))]
     {
-        let _ = program_args;
+        let _ = command;
         format!("cannot run {program} in a fence on this system")
     }
 }
@@ -176,9 +199,101 @@ mod imp {
         }
         Ok(())
     }
+
+    /// Fences this process, then returns the command to replace it with.
+    pub fn command(
+        read_write: &[PathBuf],
+        read_only: &[PathBuf],
+        program: &str,
+    ) -> Result<std::process::Command, String> {
+        restrict(read_write, read_only)?;
+        Ok(std::process::Command::new(program))
+    }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+mod imp {
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    /// Applies a Seatbelt profile to the program it runs. Deprecated by Apple but still
+    /// shipped and supported; Girdle's workspace forbids `unsafe`, so the fence runs it
+    /// rather than calling `sandbox_init` itself.
+    const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
+
+    pub fn is_supported() -> bool {
+        Path::new(SANDBOX_EXEC).is_file()
+    }
+
+    /// A Seatbelt profile that, like the Landlock fence, only limits files: everything
+    /// else (processes, network, Mach services) stays allowed. Reading file metadata stays
+    /// allowed too, as Landlock does not limit it either and many tools stat parent folders.
+    pub fn profile(read_write: &[PathBuf], read_only: &[PathBuf]) -> String {
+        let mut out = String::from(
+            "(version 1)\n(allow default)\n(deny file-read* file-write*)\n\
+             (allow file-read-metadata)\n(allow file-read-data (literal \"/\"))\n",
+        );
+        for path in read_only.iter().chain(read_write) {
+            if let Some(path) = resolve(path) {
+                out.push_str(&format!("(allow file-read* (subpath {}))\n", quote(&path)));
+            }
+        }
+        for path in read_write {
+            if let Some(path) = resolve(path) {
+                out.push_str(&format!(
+                    "(allow file-write* file-ioctl (subpath {}))\n",
+                    quote(&path)
+                ));
+            }
+        }
+        out
+    }
+
+    /// Seatbelt matches real paths (`/tmp` is `/private/tmp`), so symlinks are resolved;
+    /// folders that do not exist are left out.
+    fn resolve(path: &Path) -> Option<String> {
+        std::fs::canonicalize(path)
+            .ok()
+            .map(|path| path.display().to_string())
+    }
+
+    fn quote(path: &str) -> String {
+        format!("\"{}\"", path.replace('\\', "\\\\").replace('"', "\\\""))
+    }
+
+    pub fn command(
+        read_write: &[PathBuf],
+        read_only: &[PathBuf],
+        program: &str,
+    ) -> Result<Command, String> {
+        let mut command = Command::new(SANDBOX_EXEC);
+        command
+            .arg("-p")
+            .arg(profile(read_write, read_only))
+            .arg("--")
+            .arg(program);
+        Ok(command)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn profile_resolves_symlinks_and_skips_missing_folders() {
+            let profile = profile(&["/tmp".into()], &["/no/such/folder".into()]);
+            assert!(profile.contains("(allow file-write* file-ioctl (subpath \"/private/tmp\"))"));
+            assert!(!profile.contains("/no/such/folder"));
+        }
+
+        #[test]
+        fn quotes_are_escaped() {
+            assert_eq!(quote(r#"/a "b"\c"#), r#""/a \"b\"\\c""#);
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 mod imp {
     use std::path::PathBuf;
 
@@ -186,8 +301,12 @@ mod imp {
         false
     }
 
-    pub fn restrict(_read_write: &[PathBuf], _read_only: &[PathBuf]) -> Result<(), String> {
-        Err("fencing commands needs Linux".to_owned())
+    pub fn command(
+        _read_write: &[PathBuf],
+        _read_only: &[PathBuf],
+        _program: &str,
+    ) -> Result<std::process::Command, String> {
+        Err("fencing commands needs Linux or macOS".to_owned())
     }
 }
 

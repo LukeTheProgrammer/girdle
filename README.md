@@ -306,8 +306,10 @@ can only write to the environment's folders, `/tmp`, `/dev` and common tool cach
 (`/usr`, `/etc`, ...) and a few tool locations (`~/.gitconfig`, `~/.local/bin`, `~/.nvm`).
 Everything else, including `~/.ssh`, `~/.aws` and `~/.girdle`, is closed. Add more with
 `sandbox_paths`. The fence only applies to the commands Girdle runs, not to Girdle or the
-rest of your system, and needs nothing installed. Where Landlock is missing (macOS,
-Windows, old kernels), commands run unfenced, still starting in the environment's folder and
+rest of your system, and needs nothing installed. On macOS the same fence uses Seatbelt,
+through the built-in `/usr/bin/sandbox-exec`, with the same folders plus the macOS system
+ones (`/System`, `/Library`, `/opt/homebrew`, ...) and `$TMPDIR`. Where neither is
+available (Windows, old Linux kernels), commands run unfenced, still starting in the environment's folder and
 still needing your approval, and Girdle says so when it starts.
 
 Because `~/.ssh` is closed, commands that need it (such as `git push` over SSH) do not work
