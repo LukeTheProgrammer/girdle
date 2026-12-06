@@ -160,7 +160,7 @@ pub fn read_masked(label: &str) -> Result<SecretString, String> {
 }
 
 /// Says where a key was saved.
-fn saved_message(provider: &str, saved: &SavedTo) -> String {
+pub fn saved_message(provider: &str, saved: &SavedTo) -> String {
     match saved {
         SavedTo::Keyring => format!("Saved the {provider} key in the OS keyring."),
         SavedTo::FallbackFile { path, reason } => format!(

@@ -21,7 +21,7 @@ mod picker;
 mod text;
 mod ui;
 
-use std::io::stdout;
+use std::io::{IsTerminal, stdout};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -121,9 +121,20 @@ async fn run_app(options: RunOptions, mut settings: Settings) -> Result<(), Stri
     }
 
     // Check the setup before taking over the terminal, so errors print normally. With no
-    // key at all the TUI still starts, so the user can run /login or /auth.
+    // key at all the TUI still starts, so the user can run /login or /auth. When the chosen
+    // provider has no key and someone is at the terminal, ask for it and save it.
     let store = envs::credentials(&settings)?;
-    let resolved = match Provider::resolve_with(Some(&store), |name| settings.var(name)) {
+    let mut resolved = Provider::resolve_with(Some(&store), |name| settings.var(name));
+    if let Err(ProviderError::MissingKey(kind, var_name)) = &resolved
+        && std::io::stdin().is_terminal()
+    {
+        eprintln!("girdle: {kind} needs an API key ({var_name} is not set and none is saved).");
+        let key = auth::read_masked(kind)?;
+        let saved = store.save(kind, &key).map_err(|err| err.to_string())?;
+        eprintln!("{}", auth::saved_message(kind, &saved));
+        resolved = Provider::resolve_with(Some(&store), |name| settings.var(name));
+    }
+    let resolved = match resolved {
         Ok(resolved) => Some(resolved),
         Err(ProviderError::NoKey) => None,
         Err(err) => return Err(err.to_string()),
